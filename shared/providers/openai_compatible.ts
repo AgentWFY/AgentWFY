@@ -156,6 +156,68 @@ interface PendingToolCall {
   timeoutMs?: number
 }
 
+/** Repair a message array the API will refuse to accept.
+ *
+ *  Every assistant message that carries `tool_calls` must be followed by one
+ *  `tool` message per id, before any other message — otherwise the request fails
+ *  with "An assistant message with 'tool_calls' must be followed by tool messages
+ *  responding to each 'tool_call_id'". Two things can put a session in that
+ *  shape: an older build of `addToolResult` interleaved a synthesized image
+ *  message between two tool replies, and a process that dies mid-round can
+ *  persist a block whose replies never arrived. Either way the bad history is
+ *  permanent — every later request resends it — so repair it on restore and
+ *  again when building a request body.
+ *
+ *  A well-formed array comes back with the same messages in the same order. */
+export function sanitizeToolCallSequence(messages: InternalMessage[]): InternalMessage[] {
+  const out: InternalMessage[] = []
+  // Replies this walk has already placed, either because they followed their
+  // block or because they were pulled forward to it.
+  const placed = new Set<number>()
+
+  for (let i = 0; i < messages.length; i++) {
+    if (placed.has(i)) continue
+    const msg = messages[i]
+
+    // A tool reply with no tool_calls block of its own can never be sent.
+    if (msg.role === 'tool') {
+      console.warn('[openai-compatible] dropping orphan tool message', msg.tool_call_id)
+      continue
+    }
+
+    out.push(msg)
+    const calls = msg.role === 'assistant' && Array.isArray(msg.tool_calls) ? msg.tool_calls : null
+    if (!calls || calls.length === 0) continue
+
+    const ids = (calls as Array<{ id?: string }>).map(tc => tc.id ?? '')
+    // Collect this block's replies from wherever they ended up: the contiguous
+    // run first, then anything further ahead that answers one of these ids.
+    // Stop at the next tool_calls block so its replies stay its own.
+    const replies = new Map<string, InternalMessage>()
+    for (let j = i + 1; j < messages.length && replies.size < ids.length; j++) {
+      if (placed.has(j)) continue
+      const candidate = messages[j]
+      if (candidate.role === 'assistant' && Array.isArray(candidate.tool_calls) && candidate.tool_calls.length > 0) break
+      if (candidate.role !== 'tool') continue
+      const id = candidate.tool_call_id ?? ''
+      if (!ids.includes(id) || replies.has(id)) continue
+      replies.set(id, candidate)
+      placed.add(j)
+    }
+
+    for (const id of ids) {
+      const reply = replies.get(id)
+      if (reply) out.push(reply)
+      else {
+        console.warn('[openai-compatible] tool call never got a result; sending a placeholder', id)
+        out.push({ role: 'tool', tool_call_id: id, content: '(tool result missing)' })
+      }
+    }
+  }
+
+  return out
+}
+
 // ── OpenAI-compatible provider session ──
 
 
@@ -200,6 +262,10 @@ class OpenAICompatibleSession implements ProviderSession {
     if (initialDisplayMessages) {
       this.displayMessages = initialDisplayMessages.slice()
     }
+    // Repair history saved by a build that could interleave files between tool
+    // replies, or by a process that died mid-round. Doing it here means the
+    // healed shape is what this session persists from now on.
+    this.messages = sanitizeToolCallSequence(this.messages)
     this._committedLength = this.messages.length
   }
 
@@ -300,6 +366,10 @@ class OpenAICompatibleSession implements ProviderSession {
     }
   }
 
+  /** Append one tool reply and show it on the assistant message that asked for
+   *  it. Files from the result are *not* handled here — see
+   *  {@link addFilesAsUserMessage} for why they have to wait until the whole
+   *  block is answered. */
   private addToolResult(id: string, content: (TextContent | FileContent)[], isError: boolean): void {
     const textParts = content
       .filter((c): c is TextContent => c.type === 'text')
@@ -310,26 +380,6 @@ class OpenAICompatibleSession implements ProviderSession {
       content: textParts.join('\n'),
     })
 
-    // Forward files as a follow-up user message (OpenAI tool role only supports text)
-    const files = content.filter((c): c is FileContent => c.type === 'file')
-    if (files.length > 0) {
-      const fileBlocks: unknown[] = []
-      for (const f of files) {
-        if (f.mimeType.startsWith('image/')) {
-          fileBlocks.push({
-            type: 'image_url',
-            image_url: { url: `data:${f.mimeType};base64,${f.data}` },
-          })
-        } else {
-          fileBlocks.push({
-            type: 'text',
-            text: `[Attached file (${f.mimeType}) — not supported by this provider]`,
-          })
-        }
-      }
-      this.messages.push({ role: 'user', content: fileBlocks })
-    }
-
     // Add exec_js_result block to last assistant display message
     const lastAssistant = this.displayMessages.length > 0
       ? this.displayMessages[this.displayMessages.length - 1]
@@ -337,6 +387,31 @@ class OpenAICompatibleSession implements ProviderSession {
     if (lastAssistant && lastAssistant.role === 'assistant') {
       lastAssistant.blocks.push({ type: 'exec_js_result', id, content, isError })
     }
+  }
+
+  /** Files a tool produced ride in a user message, because the tool role only
+   *  carries text.
+   *
+   *  This must run after every reply in the block has been added: the API
+   *  requires a `tool_calls` message to be followed by its tool replies and
+   *  nothing else, so a file message pushed between two replies makes the
+   *  request — and every later request that resends the history — invalid. */
+  private addFilesAsUserMessage(files: FileContent[]): void {
+    const fileBlocks: unknown[] = []
+    for (const f of files) {
+      if (f.mimeType.startsWith('image/')) {
+        fileBlocks.push({
+          type: 'image_url',
+          image_url: { url: `data:${f.mimeType};base64,${f.data}` },
+        })
+      } else {
+        fileBlocks.push({
+          type: 'text',
+          text: `[Attached file (${f.mimeType}) — not supported by this provider]`,
+        })
+      }
+    }
+    this.messages.push({ role: 'user', content: fileBlocks })
   }
 
   private async *doStream(executeTool: ToolExecutor): AsyncGenerator<StreamEvent> {
@@ -356,7 +431,10 @@ class OpenAICompatibleSession implements ProviderSession {
 
     const body: Record<string, unknown> = {
       model: modelId,
-      messages: this.messages,
+      // Re-sanitized per request, not just at construction: a round that dies
+      // between the assistant message and its replies leaves this session's
+      // array invalid until the guard above sees it, and nothing else checks.
+      messages: sanitizeToolCallSequence(this.messages),
       tools: this.config.tools.map(t => ({ type: 'function', function: t })),
       stream: true,
       stream_options: { include_usage: true },
@@ -600,9 +678,19 @@ class OpenAICompatibleSession implements ProviderSession {
         return
       }
 
-      // Process results
+      // Process results. Every tool reply for the block goes in first — the API
+      // rejects a block that has anything other than tool replies before its
+      // last reply — and only then do any files become a user message.
+      const carriedFiles: FileContent[] = []
       for (let i = 0; i < pendingTools.length; i++) {
-        this.addToolResult(pendingTools[i].id, results[i].content, results[i].isError)
+        const result = results[i]
+        this.addToolResult(pendingTools[i].id, result.content, result.isError)
+        for (const c of result.content) {
+          if (c.type === 'file') carriedFiles.push(c)
+        }
+      }
+      if (carriedFiles.length > 0) {
+        this.addFilesAsUserMessage(carriedFiles)
       }
       this._partialDisplayMessage = null
       this._committedLength = this.messages.length
