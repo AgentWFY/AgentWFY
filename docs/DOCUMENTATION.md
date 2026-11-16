@@ -127,7 +127,7 @@ The chat panel is the primary way to interact with your agent. It features:
 
 ### Provider Status Line
 
-The bottom of the chat shows the current provider and model info. When reasoning is enabled, it shows the effort level. After each response, input token count is displayed.
+The bottom of the chat shows the current provider and model info. When reasoning is enabled, it shows the effort level. After each response, the built-in provider also shows token usage for that request: `ctx` (input + output tokens), `cache` (prompt tokens served from cache, when the API reports it), and `+N` output tokens.
 
 ### Switching Providers
 

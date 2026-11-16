@@ -132,6 +132,58 @@ function formatTokenCount(tokens: number): string {
   return tokens >= 1000 ? `${(tokens / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(tokens)
 }
 
+// ── Token usage ──
+
+/** Usage reported by the most recent completed request. Kept per session (not
+ *  per process) so the status line describes the conversation being viewed. */
+interface SessionUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedTokens: number
+}
+
+function emptyUsage(): SessionUsage {
+  return { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+}
+
+function readTokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0
+}
+
+/** Read the OpenAI-compatible `usage` object. Besides `prompt_tokens` and
+ *  `completion_tokens`, accept the cache counters some backends use instead of
+ *  `prompt_tokens_details.cached_tokens` (DeepSeek reports
+ *  `prompt_cache_hit_tokens`). `prompt_tokens` already includes cached input,
+ *  so the cached count is a subset to display, not an addition to the context
+ *  size. */
+function parseUsage(raw: unknown): SessionUsage | null {
+  if (!raw || typeof raw !== 'object') return null
+  const usage = raw as Record<string, unknown>
+  const completionTokens = readTokenCount(usage.completion_tokens)
+  let inputTokens = readTokenCount(usage.prompt_tokens)
+  if (inputTokens === 0) {
+    const totalTokens = readTokenCount(usage.total_tokens)
+    if (totalTokens > completionTokens) inputTokens = totalTokens - completionTokens
+  }
+  if (inputTokens === 0 && completionTokens === 0) return null
+
+  const details = usage.prompt_tokens_details
+  const cachedTokens =
+    (details && typeof details === 'object'
+      ? readTokenCount((details as Record<string, unknown>).cached_tokens)
+      : 0)
+    || readTokenCount(usage.prompt_cache_hit_tokens)
+    || readTokenCount(usage.cached_tokens)
+
+  return {
+    inputTokens,
+    outputTokens: completionTokens,
+    // Defensive: a cache counter larger than the prompt would make the status
+    // line look wrong, and every backend reports it as a subset anyway.
+    cachedTokens: inputTokens > 0 ? Math.min(cachedTokens, inputTokens) : 0,
+  }
+}
+
 // ── Internal message types (OpenAI format) ──
 
 interface InternalMessage {
@@ -245,6 +297,8 @@ class OpenAICompatibleSession implements ProviderSession {
   /** Survives across round trips, unlike `abortController` — each round builds
    *  a fresh one, so a stop that lands between rounds would otherwise be lost. */
   private _abortRequested = false
+  /** Usage from the most recently completed request, shown in the status line. */
+  private usage: SessionUsage = emptyUsage()
 
   constructor(
     config: ProviderSessionConfig,
@@ -321,6 +375,19 @@ class OpenAICompatibleSession implements ProviderSession {
     const parts: string[] = [this.getEffectiveModelId()]
     if (this.providerConfig.reasoning) {
       parts.push(this.providerConfig.reasoning)
+    }
+    // Same shape as the Anthropic provider's status line: context size for the
+    // last request, how much of its input was cached, and output tokens. The
+    // usage object only arrives at the end of a stream, so these fields stay
+    // at the previous turn's values while the next one is in flight.
+    if (this.usage.inputTokens > 0) {
+      parts.push(`ctx: ${formatTokenCount(this.usage.inputTokens + this.usage.outputTokens)}`)
+      if (this.usage.cachedTokens > 0) {
+        parts.push(`cache: ${formatTokenCount(this.usage.cachedTokens)}`)
+      }
+      if (this.usage.outputTokens > 0) {
+        parts.push(`+${formatTokenCount(this.usage.outputTokens)}`)
+      }
     }
     return parts.join(' · ')
   }
@@ -522,7 +589,9 @@ class OpenAICompatibleSession implements ProviderSession {
     let thinkingText = ''
     const toolCalls = new Map<number, ToolCallEntry>()
     const pendingTools: PendingToolCall[] = []
-    let inputTokens = 0
+    // The final chunk of an OpenAI stream carries usage, usually with an empty
+    // `choices` array. Keep the last well-formed one this request reported.
+    let requestUsage: SessionUsage | null = null
     const hideThinking = this.providerConfig.hideThinking
     let lastThinkingKeepaliveAt = Date.now()
 
@@ -539,8 +608,7 @@ class OpenAICompatibleSession implements ProviderSession {
 
         // Usage
         if (chunk.usage) {
-          const u = chunk.usage as Record<string, unknown>
-          inputTokens = (u.prompt_tokens as number) ?? 0
+          requestUsage = parseUsage(chunk.usage) ?? requestUsage
         }
 
         const choices = chunk.choices as Array<{ delta: Record<string, unknown>; finish_reason?: string }> | undefined
@@ -601,6 +669,10 @@ class OpenAICompatibleSession implements ProviderSession {
       throw new ProviderError(message, 'network')
     }
 
+    // Keep the usage even while the turn continues with a tool round: the next
+    // request's status line (and its thinking keepalives) should show it.
+    if (requestUsage) this.usage = requestUsage
+
     // Finalize tool calls
     for (const entry of toolCalls.values()) {
       let args: Record<string, unknown> = {}
@@ -656,8 +728,8 @@ class OpenAICompatibleSession implements ProviderSession {
     this.displayMessages.push(displayMsg)
     this._partialDisplayMessage = pendingTools.length > 0 ? displayMsg : null
 
-    // Update status line with context size
-    if (inputTokens > 0) {
+    // Update status line with the usage this request reported
+    if (this.usage.inputTokens > 0) {
       yield { type: 'status_line', text: this.buildStatusLine() }
     }
 
