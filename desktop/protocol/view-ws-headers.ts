@@ -141,8 +141,9 @@ export function installViewWsHeaderHook(options: {
   hook.session.webRequest.onBeforeSendHeaders(
     { urls: ['ws://*/*', 'wss://*/*'] },
     (details, callback) => {
-      // Tab views share the agent session. A real page's handshake carries its
-      // own site as Origin, never the pseudo-host, so this leaves it untouched.
+      // Only rewrite handshakes originating from the agent view's pseudo-host;
+      // any other frame (e.g. an embedded iframe) carries its own site as
+      // Origin and is left untouched.
       if (readHeader(details.requestHeaders, 'origin') !== hook.viewOrigin) {
         callback({ requestHeaders: details.requestHeaders });
         return;

@@ -1,4 +1,4 @@
-import { net, session } from 'electron';
+import { session } from 'electron';
 import type { BaseWindow, WebContentsView } from 'electron';
 import fs from 'fs';
 import path from 'path';
@@ -59,8 +59,15 @@ export interface AgentContextFactoryDeps {
   actionRegistry: ActionRegistry;
 }
 
+interface AgentSessions {
+  /** Session for DB/file views — intercepts `https` for the agent pseudo-host. */
+  viewSession: Electron.Session;
+  /** Clean session for `url` tabs — no `https` protocol interception so real websites use native Chromium networking. */
+  webSession: Electron.Session;
+}
+
 export class AgentContextFactory {
-  private agentSessions = new Map<string, Electron.Session>();
+  private agentSessions = new Map<string, AgentSessions>();
   private readonly deps: AgentContextFactoryDeps;
 
   constructor(deps: AgentContextFactoryDeps) {
@@ -146,7 +153,7 @@ export class AgentContextFactory {
     // Desktop-only surfaces are built up-front because the shared runtime
     // needs the tab/palette/renderer/external hosts during builtin-function
     // registration.
-    const agentSession = this.ensureAgentSession(agentId);
+    const { viewSession, webSession } = this.ensureAgentSessions(agentId);
     this.attachAgentViewHandler(agentId, agentId, new LocalFileSource(agentId));
     const registerSender = (webContentsId: number) => this.deps.registerTabSender(webContentsId, agentId);
     const unregisterSender = (webContentsId: number) => this.deps.unregisterTabSender(webContentsId);
@@ -163,7 +170,8 @@ export class AgentContextFactory {
       handleAction: this.deps.handleShortcutAction,
       agentId,
       cacheRoot: agentId,
-      session: agentSession,
+      viewSession,
+      webSession,
       registerSender,
       unregisterSender,
       getOverlayViews: this.deps.getOverlayViews,
@@ -241,11 +249,7 @@ export class AgentContextFactory {
       });
       this.deps.actionRegistry.clearAgent(agentId);
       closeAgentDb(ctx.cacheRoot);
-      const agentSession = this.agentSessions.get(ctx.agentId);
-      if (agentSession) {
-        agentSession.protocol.unhandle('https');
-        this.agentSessions.delete(ctx.agentId);
-      }
+      this.disposeAgentSessions(ctx.agentId);
       return;
     }
 
@@ -285,35 +289,45 @@ export class AgentContextFactory {
     stopCleanupSchedulerForAgent(agentId);
     disposeDesktopRuntime(agentId);
     closeAgentDb(agentId);
-
-    const agentSession = this.agentSessions.get(agentId);
-    if (agentSession) {
-      agentSession.protocol.unhandle('https');
-      uninstallViewWsHeaderHook(agentId);
-      this.agentSessions.delete(agentId);
-    }
+    this.disposeAgentSessions(agentId);
   }
 
-  private ensureAgentSession(agentId: string): Electron.Session {
-    let agentSession = this.agentSessions.get(agentId);
-    if (agentSession) return agentSession;
-    agentSession = session.fromPartition(`agent:${agentId}`);
-    this.agentSessions.set(agentId, agentSession);
-    return agentSession;
+  private ensureAgentSessions(agentId: string): AgentSessions {
+    let sessions = this.agentSessions.get(agentId);
+    if (sessions) return sessions;
+    // Views and URL tabs live in separate partitions so only views pay for the
+    // scheme-wide `https` protocol handler. URL tabs keep native Chromium
+    // networking (cookies, redirects, Origin/Referer, Sec-Fetch-*, SameSite).
+    sessions = {
+      viewSession: session.fromPartition(`agent-views:${agentId}`),
+      webSession: session.fromPartition(`agent:${agentId}`),
+    };
+    this.agentSessions.set(agentId, sessions);
+    return sessions;
+  }
+
+  private disposeAgentSessions(agentId: string): void {
+    const sessions = this.agentSessions.get(agentId);
+    if (!sessions) return;
+    sessions.viewSession.protocol.unhandle('https');
+    uninstallViewWsHeaderHook(agentId);
+    this.agentSessions.delete(agentId);
   }
 
   // Idempotent: re-attaching for the same agentId replaces the previous handlers.
-  // Intercepts https on the agent's session — requests whose hostname matches
-  // the agent's pseudo-host get routed to the view handler; everything else
-  // falls through to the real network via net.fetch. Also installs the
+  // Intercepts https on the agent's view session — requests whose hostname
+  // matches the agent's pseudo-host get routed to the view handler; everything
+  // else falls through via viewSession.fetch so cookies stay in viewSession
+  // instead of leaking into session.defaultSession. Also installs the
   // WebSocket handshake-header hook, which keys off that same hostname.
   private attachAgentViewHandler(agentId: string, cacheRoot: string, fileSource: FileSource): void {
-    const agentSession = this.agentSessions.get(agentId);
-    if (!agentSession) {
-      throw new Error(`No Electron session for agent ${agentId}; call ensureAgentSession first`);
+    const sessions = this.agentSessions.get(agentId);
+    if (!sessions) {
+      throw new Error(`No Electron sessions for agent ${agentId}; call ensureAgentSessions first`);
     }
-    if (agentSession.protocol.isProtocolHandled('https')) {
-      agentSession.protocol.unhandle('https');
+    const { viewSession } = sessions;
+    if (viewSession.protocol.isProtocolHandled('https')) {
+      viewSession.protocol.unhandle('https');
     }
     const viewHandler = createViewProtocolHandler({
       cacheRoot,
@@ -321,14 +335,14 @@ export class AgentContextFactory {
       fileSource,
     });
     const ownHostname = agentHostname(agentId);
-    agentSession.protocol.handle('https', (request) => {
+    viewSession.protocol.handle('https', (request) => {
       const url = new URL(request.url);
       if (url.hostname === ownHostname) {
         return viewHandler(request, url);
       }
-      return net.fetch(request, { bypassCustomProtocolHandlers: true });
+      return viewSession.fetch(request, { bypassCustomProtocolHandlers: true });
     });
-    installViewWsHeaderHook({ agentId, session: agentSession, viewHostname: ownHostname });
+    installViewWsHeaderHook({ agentId, session: viewSession, viewHostname: ownHostname });
   }
 
   private createTabRuntime(
@@ -336,7 +350,7 @@ export class AgentContextFactory {
     cacheRoot: string,
     shortcutManager: ShortcutManager,
   ): { tabViewManager: TabViewManager; pageTools: PageApi } {
-    const agentSession = this.ensureAgentSession(ownerAgentId);
+    const { viewSession, webSession } = this.ensureAgentSessions(ownerAgentId);
     const registerSender = (webContentsId: number) => this.deps.registerTabSender(webContentsId, ownerAgentId);
     const unregisterSender = (webContentsId: number) => this.deps.unregisterTabSender(webContentsId);
 
@@ -351,7 +365,8 @@ export class AgentContextFactory {
       handleAction: this.deps.handleShortcutAction,
       agentId: ownerAgentId,
       cacheRoot,
-      session: agentSession,
+      viewSession,
+      webSession,
       registerSender,
       unregisterSender,
       getOverlayViews: this.deps.getOverlayViews,

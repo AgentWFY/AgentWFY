@@ -152,7 +152,8 @@ interface TabViewManagerDeps {
   matchShortcut: (key: string, meta: boolean, ctrl: boolean, shift: boolean, alt: boolean) => string | null;
   handleAction?: (action: string) => void;
   agentId: string;
-  session: Electron.Session;
+  viewSession: Electron.Session;
+  webSession: Electron.Session;
   registerSender?: (webContentsId: number) => void;
   unregisterSender?: (webContentsId: number) => void;
   // Views that must stay above the selected tab in the window's child
@@ -256,10 +257,9 @@ export class TabViewManager {
     const isUrlTab = options?.tabType === 'url';
 
     // The preload exposes window.agentwfy only when location.hostname matches
-    // this exact host. Passing it via additionalArguments lets the preload
-    // verify identity without an IPC roundtrip, and keeps the runtime
-    // un-exposed if a spoofed *.views.agentwfy.local name ever resolves
-    // through the user's DNS/mDNS/hosts.
+    // this exact host. URL tabs don't receive --agent-host and use the clean
+    // webSession (no https protocol interception), keeping real websites on
+    // native Chromium networking and unable to reach the agent runtime IPC.
     const expectedAgentHost = agentHostname(this.deps.agentId);
     const view = new WebContentsView({
       webPreferences: {
@@ -268,8 +268,8 @@ export class TabViewManager {
         nodeIntegration: false,
         webSecurity: isUrlTab,
         backgroundThrottling: false,
-        session: this.deps.session,
-        additionalArguments: [`--agent-host=${expectedAgentHost}`],
+        session: isUrlTab ? this.deps.webSession : this.deps.viewSession,
+        ...(isUrlTab ? {} : { additionalArguments: [`--agent-host=${expectedAgentHost}`] }),
       },
     });
     view.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#1a1a1a' : '#ffffff');
