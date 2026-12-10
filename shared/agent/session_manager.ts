@@ -75,6 +75,7 @@ interface SessionEntry {
   wasStreaming?: boolean
   notifyOnFinish?: boolean
   autoPublishResponse?: boolean
+  disposeOnFinish?: boolean
 }
 
 export type AgentEventListener = (sessionId: string, event: AgentWFYAgentEvent) => void
@@ -379,11 +380,16 @@ export class AgentSessionManager {
   switchTo(sessionId: string): void {
     const entry = this.sessions.get(sessionId)
     if (!entry) return
-    // Switch to a currently-streaming session
+    // Adopting a live session into the chat panel keeps it alive like any other
+    // chat session instead of auto-disposing it when its turn ends.
+    entry.disposeOnFinish = false
     this._activeSessionId = sessionId
+    this._activeMessages = []
     this._activeLabel = entry.label
     this._activeNotifyOnFinish = entry.notifyOnFinish ?? false
     this._activeProviderId = entry.agent.providerId
+    this._activeCanContinue = false
+    this._activeCanRewind = false
     this.notify()
   }
 
@@ -436,6 +442,7 @@ export class AgentSessionManager {
 
     const entry = this.trackSession(sessionId, agent, 'Spawned session')
     entry.autoPublishResponse = true
+    entry.disposeOnFinish = true
     this.notify()
 
     agent.prompt(prompt, { providerOptions }).catch((err) => {
@@ -450,9 +457,14 @@ export class AgentSessionManager {
     message: string,
     opts: { autoPublishResponse?: boolean; files?: FileContent[] } = {},
   ): Promise<void> {
+    const autoPublish = opts.autoPublishResponse ?? true
+
     // Check if this session is already in memory (streaming or idle)
     const existing = this.sessions.get(sessionId)
     if (existing) {
+      if (autoPublish) {
+        existing.autoPublishResponse = true
+      }
       await existing.agent.prompt(message, { streamingBehavior: 'followUp', files: opts.files })
       return
     }
@@ -463,15 +475,19 @@ export class AgentSessionManager {
     const agent = await this.createAgentInstance({ sessionFile })
     this.deps.getJsRuntime().ensureWorker(agent.sessionId)
 
-    const entry = this.trackSession(agent.sessionId, agent, 'sendToSession')
-    entry.autoPublishResponse = opts.autoPublishResponse ?? true
+    const label = agent.agent.getProviderTitle()
+      || (agent.sessionId === this._activeSessionId ? this._activeLabel : '')
+      || 'sendToSession'
+    const entry = this.trackSession(agent.sessionId, agent, label)
+    entry.autoPublishResponse = autoPublish
+    entry.disposeOnFinish = autoPublish && agent.sessionId !== this._activeSessionId
     this.notify()
 
     await agent.prompt(message, { files: opts.files })
   }
 
   async openSessionInChat(sessionId: string): Promise<{ label: string }> {
-    // If it's currently streaming in memory, switch to it
+    // If it's currently in memory, switch to it (and keep it alive in chat)
     const entry = this.sessions.get(sessionId)
     if (entry) {
       this.switchTo(sessionId)
@@ -757,18 +773,52 @@ export class AgentSessionManager {
       this.deps.notificationHost.bounce?.()
     }
 
-    // Auto-publish response for spawned/sendToSession sessions
-    if (entry.autoPublishResponse) {
-      const lastMsg = getLastAssistantMessage(entry.agent.messages)
-      const lastText = lastMsg ? getTextFromDisplayMessage(lastMsg) : ''
-      this.deps.busPublish(`session:response:${sessionId}`, { sessionId, response: lastText })
-
-      // Dispose spawned/background sessions immediately
-      void this.disposeSession(sessionId)
+    // Auto-publish response / dispose for spawned & sendToSession turns
+    const shouldPublish = entry.autoPublishResponse === true
+    const shouldDispose = entry.disposeOnFinish === true
+    if (shouldPublish) {
+      entry.autoPublishResponse = false
+    }
+    if (!shouldPublish && !shouldDispose) {
       return
     }
 
-    // Regular sessions: keep alive until explicitly closed
+    const lastMsg = shouldPublish ? getLastAssistantMessage(entry.agent.messages) : undefined
+    const lastText = lastMsg ? getTextFromDisplayMessage(lastMsg) : ''
+    void this.finalizeBackgroundTurn(sessionId, entry, shouldPublish, lastText, shouldDispose).catch((err) => {
+      console.error('[AgentSessionManager] finalizeBackgroundTurn failed:', err)
+    })
+  }
+
+  private async finalizeBackgroundTurn(
+    sessionId: string,
+    entry: SessionEntry,
+    shouldPublish: boolean,
+    responseText: string,
+    shouldDispose: boolean,
+  ): Promise<void> {
+    // Flush the settled transcript to disk before announcing completion or
+    // disposing: subscribers reacting to `session:response:<id>` (e.g.
+    // sendToSession, openSessionInChat, readSession) expect the file on disk.
+    await entry.agent.flushPersist()
+
+    if (this.sessions.get(sessionId) !== entry) return
+
+    if (shouldPublish) {
+      this.deps.busPublish(`session:response:${sessionId}`, { sessionId, response: responseText })
+    }
+
+    // Re-check after flushing & publishing: the session may have been opened
+    // in chat, received a follow-up, or already been disposed.
+    if (
+      shouldDispose
+      && entry.disposeOnFinish
+      && this.sessions.get(sessionId) === entry
+      && !entry.agent.isStreaming
+      && sessionId !== this._activeSessionId
+    ) {
+      await this.disposeSession(sessionId)
+    }
   }
 
   private async disposeSession(sessionId: string): Promise<void> {
@@ -777,11 +827,19 @@ export class AgentSessionManager {
 
     if (entry.agent.isStreaming) {
       await entry.agent.abort()
+      await entry.agent.flushPersist()
+      if (this.sessions.get(sessionId) !== entry) return
     }
 
     if (sessionId === this._activeSessionId) {
+      // Keep `_activeSessionId` so the displayed session stays active and can
+      // be lazy-reloaded from disk on the next message (matching loadSessionFromFile).
       this._activeMessages = [...entry.agent.messages]
-      this._activeSessionId = null
+      this._activeLabel = entry.label
+      this._activeProviderId = entry.agent.providerId
+      this._activeCanContinue = entry.agent.canContinue
+      // Only interrupted turns persist their rewind point to disk — see AgentWFYAgent.persistSession.
+      this._activeCanRewind = entry.agent.agent.lastTurnInterrupted && entry.agent.canRewind
     }
 
     this.deps.getJsRuntime().terminateWorker(sessionId)

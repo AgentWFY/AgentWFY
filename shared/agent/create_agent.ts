@@ -383,6 +383,16 @@ export class AgentWFYAgent {
     void this.persistSession()
   }
 
+  /** Flush the current settled state to disk (when there are messages) and
+   *  wait for any in-flight writes before disposing or announcing completion. */
+  async flushPersist(): Promise<void> {
+    if (this.messages.length > 0) {
+      await this.persistSession()
+    } else {
+      await this.sessionWritePromise
+    }
+  }
+
   dispose(): void {
     if (this.disposed) {
       return
