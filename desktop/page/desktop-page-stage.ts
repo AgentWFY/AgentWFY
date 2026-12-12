@@ -58,6 +58,7 @@ export class DesktopPageStage {
 
   private readonly managedViews = new Map<WebContents, WebContentsView>();
   private readonly observedNonTabViews = new WeakSet<WebContents>();
+  private readonly hibernatedViews = new WeakSet<WebContentsView>();
   private readonly initialFocusGuards = new Map<WebContents, InitialFocusGuard>();
 
   private lastLegitimateFocus: WebContents | null = null;
@@ -94,6 +95,44 @@ export class DesktopPageStage {
     const viewIdx = children.indexOf(view);
     const rendererIdx = children.indexOf(rendererView);
     return viewIdx >= 0 && rendererIdx >= 0 && viewIdx > rendererIdx;
+  }
+
+  isViewHibernated(view: WebContentsView): boolean {
+    return this.hibernatedViews.has(view);
+  }
+
+  /**
+   * Put a Layer 0 background client tab into low-power hibernation without
+   * altering its real viewport bounds (zero 0x0 collapse, zero resize reflow,
+   * scroll position preserved). Stops rAF compositing (0 fps) and enables
+   * Chromium background timer/process throttling until woken on demand.
+   */
+  hibernateView(view: WebContentsView): boolean {
+    if (view.webContents.isDestroyed()) return false;
+    if (this.activeView === view || this.pendingStageView === view) return false;
+    if (this.isViewOnStage(view)) return false;
+    if (this.hibernatedViews.has(view)) return false;
+    if (view.webContents.isLoadingMainFrame() || view.webContents.isCurrentlyAudible()) return false;
+
+    this.hibernatedViews.add(view);
+    view.webContents.setBackgroundThrottling(true);
+    view.setVisible(false);
+    return true;
+  }
+
+  /**
+   * Wake a hibernated client tab in place (staying in Layer 0 if backgrounded,
+   * so waking never flashes over the active UI or changes viewport bounds).
+   * Returns true if the view transitioned from hibernated -> awake.
+   */
+  wakeView(view: WebContentsView): boolean {
+    if (view.webContents.isDestroyed()) return false;
+    const wasHibernated = this.hibernatedViews.delete(view) || !view.getVisible();
+    if (!wasHibernated) return false;
+
+    view.webContents.setBackgroundThrottling(false);
+    view.setVisible(true);
+    return true;
   }
 
   /**
@@ -218,8 +257,13 @@ export class DesktopPageStage {
     );
 
     const alreadyAttached = mainWindow.contentView.children.includes(view);
+    const wasHibernatedInLayer0 = alreadyAttached && this.hibernatedViews.has(view) && !this.isViewOnStage(view);
     view.setBounds(targetBounds);
-    view.setVisible(true);
+    if (!wasHibernatedInLayer0) {
+      this.hibernatedViews.delete(view);
+      view.webContents.setBackgroundThrottling(false);
+      view.setVisible(true);
+    }
 
     if (!alreadyAttached) {
       try {
@@ -282,6 +326,8 @@ export class DesktopPageStage {
       );
     }
 
+    this.hibernatedViews.delete(view);
+    view.webContents.setBackgroundThrottling(false);
     view.setBounds(bounds);
     view.setVisible(true);
 
@@ -328,6 +374,7 @@ export class DesktopPageStage {
   detachView(view: WebContentsView): void {
     const wc = view.webContents;
     this.managedViews.delete(wc);
+    this.hibernatedViews.delete(view);
     this.initialFocusGuards.get(wc)?.disarm();
     if (this.lastLegitimateFocus === wc) {
       this.lastLegitimateFocus = null;

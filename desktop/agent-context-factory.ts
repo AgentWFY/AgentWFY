@@ -185,6 +185,10 @@ export class AgentContextFactory {
       webSession,
       registerSender,
       unregisterSender,
+      hasActiveWork: () => {
+        if (!agentCtxRef) return false;
+        return agentCtxRef.taskRunner.runningCount > 0 || agentCtxRef.sessionManager.streamingSessionsCount > 0;
+      },
     });
     const pageTools: PageApi = buildLocalDesktopPageTools(agentId, tabViewManager);
 

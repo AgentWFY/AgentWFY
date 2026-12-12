@@ -57,12 +57,31 @@ const VIEW_LOG_BUFFER_MAX = 1000;
 const CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS = 1000;
 const CAPTURE_PAGE_RETRY_BUDGET_MS = 2000;
 const CAPTURE_CDP_TIMEOUT_MS = 3000;
+const DEFAULT_INACTIVE_AGENT_HIBERNATE_MS = 60_000;
+const DEFAULT_ACTIVE_BG_HIBERNATE_MS = 180_000;
+const WAKE_PAINT_TIMEOUT_MS = 300;
 const WEB_CONTENTS_LOG_LEVEL_MAP: Record<string, string> = {
   debug: 'verbose',
   info: 'info',
   warning: 'warning',
   error: 'error',
 };
+
+function resolveHibernationDelays(): { inactiveAgentMs: number; activeBgMs: number } {
+  const raw = process.env.AGENTWFY_TAB_HIBERNATE_MS;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      if (parsed <= 0) return { inactiveAgentMs: 0, activeBgMs: 0 };
+      const ms = Math.floor(parsed);
+      return { inactiveAgentMs: ms, activeBgMs: ms * 2 };
+    }
+  }
+  return {
+    inactiveAgentMs: DEFAULT_INACTIVE_AGENT_HIBERNATE_MS,
+    activeBgMs: DEFAULT_ACTIVE_BG_HIBERNATE_MS,
+  };
+}
 
 function isAbortedLoadError(error: unknown): boolean {
   return (error as { code?: string })?.code === 'ERR_ABORTED' || (error as { errno?: number })?.errno === -3;
@@ -154,11 +173,16 @@ interface TabViewManagerDeps {
   webSession: Electron.Session;
   registerSender?: (webContentsId: number) => void;
   unregisterSender?: (webContentsId: number) => void;
+  /** True while this agent has streaming sessions or running tasks — postpones
+   *  idle Layer 0 hibernation so background work never pauses mid-run. */
+  hasActiveWork?: () => boolean;
   cacheRoot: string;
 }
 
 export class TabViewManager {
   private readonly tabViewsByTabId = new Map<string, TabViewState>();
+  private readonly hibernateTimers = new Map<string, NodeJS.Timeout>();
+  private readonly wakePaintPromises = new Map<string, Promise<void>>();
   private readonly presenter: DesktopTabPresenter;
   private readonly layout: DesktopPageLayout;
   private readonly pageDebugger: DesktopPageDebugger;
@@ -240,6 +264,7 @@ export class TabViewManager {
       visible: boolean;
       isSelected: boolean;
       onStage: boolean;
+      hibernated: boolean;
     }>;
   } {
     return this.layout.describeState();
@@ -402,6 +427,8 @@ export class TabViewManager {
 
     wc.once('destroyed', () => {
       this.clearHeadlessIdleTimer(tabId);
+      this.clearHibernateTimer(tabId);
+      this.wakePaintPromises.delete(tabId);
       this.deps.unregisterSender?.(wc.id);
       const existing = this.tabViewsByTabId.get(tabId);
       if (existing === state) {
@@ -496,6 +523,125 @@ export class TabViewManager {
     this.headlessIdleClose.touch(tabId);
   }
 
+  // --- Layer 0 idle hibernation ---
+
+  private clearHibernateTimer(tabId: string): void {
+    const timer = this.hibernateTimers.get(tabId);
+    if (timer) {
+      clearTimeout(timer);
+      this.hibernateTimers.delete(tabId);
+    }
+  }
+
+  private scheduleTabHibernation(tabId: string, options?: { reset?: boolean }): void {
+    const state = this.tabViewsByTabId.get(tabId);
+    if (!state || state.headless || !state.view || state.webContents.isDestroyed()) {
+      this.clearHibernateTimer(tabId);
+      return;
+    }
+
+    const stage = this.deps.getPageStage();
+    if (stage.isViewOnStage(state.view) || stage.isViewHibernated(state.view)) {
+      this.clearHibernateTimer(tabId);
+      return;
+    }
+
+    const { inactiveAgentMs, activeBgMs } = resolveHibernationDelays();
+    const delayMs = this.layout.isAgentActive() ? activeBgMs : inactiveAgentMs;
+    if (delayMs <= 0) {
+      this.clearHibernateTimer(tabId);
+      return;
+    }
+
+    if (!options?.reset && this.hibernateTimers.has(tabId)) {
+      return;
+    }
+
+    this.clearHibernateTimer(tabId);
+    const timer = setTimeout(() => {
+      this.hibernateTimers.delete(tabId);
+      this.tryHibernateTab(tabId);
+    }, delayMs);
+    this.hibernateTimers.set(tabId, timer);
+  }
+
+  private syncHibernationSchedules(options?: { resetTimers?: boolean }): void {
+    for (const tabId of this.tabViewsByTabId.keys()) {
+      this.scheduleTabHibernation(tabId, { reset: options?.resetTimers });
+    }
+  }
+
+  private tryHibernateTab(tabId: string): void {
+    const state = this.tabViewsByTabId.get(tabId);
+    if (!state || state.headless || !state.view || state.webContents.isDestroyed()) return;
+
+    const stage = this.deps.getPageStage();
+    if (stage.isViewOnStage(state.view) || stage.isViewHibernated(state.view)) return;
+
+    // Postpone while the agent has active work, an attached CDP session,
+    // an in-flight navigation, or active audio playback.
+    if (
+      this.deps.hasActiveWork?.()
+      || this.pageDebugger.hasPersistentAttachment(tabId)
+      || state.webContents.isLoadingMainFrame()
+      || state.webContents.isCurrentlyAudible()
+    ) {
+      this.scheduleTabHibernation(tabId, { reset: true });
+      return;
+    }
+
+    this.layout.hibernateClientTab(state);
+  }
+
+  private waitForWakePaintFrame(tabId: string, wc: WebContents): Promise<void> {
+    const existing = this.wakePaintPromises.get(tabId);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      if (wc.isDestroyed()) return;
+      try {
+        await Promise.race([
+          wc.executeJavaScript(
+            'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+            true,
+          ),
+          new Promise<void>((resolve) => setTimeout(resolve, WAKE_PAINT_TIMEOUT_MS)),
+        ]);
+      } catch {
+        // Page may be mid-navigation or unloaded; fall through cleanly.
+      }
+    })().finally(() => {
+      if (this.wakePaintPromises.get(tabId) === promise) {
+        this.wakePaintPromises.delete(tabId);
+      }
+    });
+
+    this.wakePaintPromises.set(tabId, promise);
+    return promise;
+  }
+
+  private async wakeClientTabForUse(
+    state: TabViewState,
+    options?: { waitForPaint?: boolean },
+  ): Promise<void> {
+    if (state.headless || !state.view || state.webContents.isDestroyed()) return;
+
+    const wasHibernated = this.layout.wakeClientTab(state);
+    // Keep the tab warm while actively used; re-arm idle sleep if still in Layer 0.
+    this.scheduleTabHibernation(state.tabId, { reset: true });
+
+    if (options?.waitForPaint) {
+      if (wasHibernated) {
+        await this.waitForWakePaintFrame(state.tabId, state.webContents);
+      } else {
+        const inflight = this.wakePaintPromises.get(state.tabId);
+        if (inflight) {
+          await inflight;
+        }
+      }
+    }
+  }
+
   private async resolveViewUpdatedAt(viewName: string): Promise<number | null> {
     try {
       const view = await getViewByName(this.deps.cacheRoot, viewName);
@@ -537,6 +683,7 @@ export class TabViewManager {
     const visible = Boolean(input.visible);
     const bounds = normalizeTabViewBounds(input.bounds);
     this.layout.applyRendererBounds(state, bounds, visible);
+    this.syncHibernationSchedules();
   }
 
   destroyTabView(tabId: string): void {
@@ -546,6 +693,8 @@ export class TabViewManager {
     }
 
     this.clearHeadlessIdleTimer(tabId);
+    this.clearHibernateTimer(tabId);
+    this.wakePaintPromises.delete(tabId);
     this.cleanupDebuggerForTab(tabId);
 
     this.tabViewsByTabId.delete(tabId);
@@ -595,6 +744,12 @@ export class TabViewManager {
     params?: unknown;
     sessionId?: string;
   }): Promise<unknown> {
+    const state = this.tabViewsByTabId.get(request.tabId);
+    if (state && !state.headless) {
+      await this.wakeClientTabForUse(state, {
+        waitForPaint: request.method === 'Page.captureScreenshot',
+      });
+    }
     return this.pageDebugger.send(request);
   }
 
@@ -603,6 +758,11 @@ export class TabViewManager {
     subscriptionId: string;
     events: string[];
   }): void {
+    const state = this.tabViewsByTabId.get(request.tabId);
+    if (state && !state.headless) {
+      this.layout.wakeClientTab(state);
+      this.clearHibernateTimer(request.tabId);
+    }
     this.pageDebugger.subscribe(request);
   }
 
@@ -620,32 +780,42 @@ export class TabViewManager {
 
   tabDebuggerDetachById(tabId: string): void {
     this.pageDebugger.detach(tabId);
+    this.syncHibernationSchedules();
   }
 
   // Brings this agent's selected client tab onto Layer 2 (above rendererView)
   // and pushes this agent's tab list to the renderer.
   activateViews(): void {
     this.layout.activateViews();
+    this.syncHibernationSchedules({ resetTimers: true });
     this.pushStateToRenderer();
     this.deps.syncFocus();
   }
 
   // Inverse of activateViews. Moves this agent's client tabs to Layer 0
   // (behind opaque rendererView) while preserving their real viewport sizes
-  // so background sessions can keep inspecting and capturing them.
+  // so background sessions can keep inspecting and capturing them, then
+  // schedules idle hibernation for unused background tabs.
   deactivateViews(): void {
     this.layout.deactivateViews();
+    this.syncHibernationSchedules({ resetTimers: true });
   }
 
   // Parks/restores client tabs in Layer 0 in response to zen mode.
   setAllTabsCollapsed(collapsed: boolean): void {
     this.layout.setAllTabsCollapsed(collapsed);
+    this.syncHibernationSchedules({ resetTimers: collapsed });
   }
 
   reloadTabView(tabId: string): Promise<void> | null {
     const state = this.tabViewsByTabId.get(tabId);
     if (!state || state.webContents.isDestroyed()) {
       return null;
+    }
+
+    if (!state.headless) {
+      this.layout.wakeClientTab(state);
+      this.scheduleTabHibernation(tabId, { reset: true });
     }
 
     return this.trackNavigationLoad(state, () => {
@@ -657,6 +827,10 @@ export class TabViewManager {
     const state = this.tabViewsByTabId.get(tabId);
     if (!state || state.webContents.isDestroyed()) {
       return;
+    }
+    if (!state.headless) {
+      this.layout.wakeClientTab(state);
+      this.scheduleTabHibernation(tabId, { reset: true });
     }
     state.webContents.toggleDevTools();
   }
@@ -815,6 +989,7 @@ export class TabViewManager {
     this.presenter.addTab(tab, { select: shouldSelect });
     const state = this.createClientTabViewState(tabId, target, { tabType: type });
     this.layout.placeClientTab(state, shouldSelect);
+    this.syncHibernationSchedules();
     this.trackNavigationLoad(state, () => state.webContents.loadURL(src));
 
     this.pushStateToRenderer();
@@ -850,6 +1025,7 @@ export class TabViewManager {
 
   private promoteSelectedToFront(): void {
     this.layout.promoteSelectedToFront();
+    this.syncHibernationSchedules();
     if (this.layout.isShowingPages()) {
       this.deps.syncFocus();
     }
@@ -878,6 +1054,7 @@ export class TabViewManager {
 
   async captureTabById(request: { tabId: string }): Promise<{ base64: string; mimeType: 'image/png' }> {
     const state = await this.resolveReadyTabViewState(request.tabId);
+    await this.wakeClientTabForUse(state, { waitForPaint: true });
     const wc = state.webContents;
 
     // Headless pages run in dedicated offscreen BrowserWindows and client tabs
@@ -991,6 +1168,7 @@ export class TabViewManager {
     timeoutMs?: number
   }): Promise<unknown> {
     const state = await this.resolveReadyTabViewState(request.tabId);
+    await this.wakeClientTabForUse(state);
     if (typeof request.code !== 'string') {
       throw new Error('runPageJs requires code as a string');
     }
@@ -1016,6 +1194,7 @@ export class TabViewManager {
     modifiers?: string[]
   }): Promise<void> {
     const state = await this.resolveReadyTabViewState(request.tabId);
+    await this.wakeClientTabForUse(state);
     const wc = state.webContents;
     const input = normalizePageInput(request);
 

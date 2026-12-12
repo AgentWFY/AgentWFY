@@ -50,6 +50,7 @@ export class DesktopPageLayout {
       visible: boolean;
       isSelected: boolean;
       onStage: boolean;
+      hibernated: boolean;
     }>;
   } {
     const mainWindow = this.deps.getMainWindow();
@@ -72,6 +73,7 @@ export class DesktopPageLayout {
           visible: false,
           isSelected: false,
           onStage: false,
+          hibernated: false,
         };
       }
 
@@ -85,6 +87,7 @@ export class DesktopPageLayout {
         visible: state.view.getVisible(),
         isSelected: state.tabId === selectedTabId,
         onStage: zIndex >= 0 && rendererZIndex >= 0 && zIndex > rendererZIndex,
+        hibernated: stage.isViewHibernated(state.view),
       };
     });
 
@@ -107,6 +110,20 @@ export class DesktopPageLayout {
    *  and while zen mode has parked every page behind rendererView. */
   isShowingPages(): boolean {
     return this.isActive && !this.collapsed;
+  }
+
+  isAgentActive(): boolean {
+    return this.isActive;
+  }
+
+  hibernateClientTab(state: TabViewState): boolean {
+    if (state.headless || !state.view) return false;
+    return this.deps.getStage().hibernateView(state.view);
+  }
+
+  wakeClientTab(state: TabViewState): boolean {
+    if (state.headless || !state.view) return false;
+    return this.deps.getStage().wakeView(state.view);
   }
 
   isUndoingAttachFocus(contents: WebContents): boolean {

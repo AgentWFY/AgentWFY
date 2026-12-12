@@ -21,6 +21,10 @@ export class DesktopPageDebugger {
     this.deps = deps;
   }
 
+  hasPersistentAttachment(tabId: string): boolean {
+    return this.attachments.has(tabId);
+  }
+
   /**
    * One-shot CDP Page.captureScreenshot fallback. If the caller didn't already
    * hold an explicit CDP attachment on this tab, attach temporarily and detach

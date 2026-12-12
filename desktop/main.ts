@@ -64,12 +64,12 @@ async function devRebuild(): Promise<void> {
 }
 
 app.commandLine.appendSwitch('disable-features', 'Autofill,AutofillServerCommunication');
-// Keep occluded/background client tabs (stacked below rendererView or when
-// another OS window covers the app) compositing and ticking rAF so agent
-// captures and background views never stall or lose their display surface.
+// Keep occluded windows compositing so awake Layer 0 tabs and minimized/covered
+// windows keep their display surface for captures. Individual tabs opt into
+// full background throttling + visibility hibernation when idle (see
+// DesktopPageStage.hibernateView), so we intentionally do NOT disable
+// renderer backgrounding or timer throttling process-wide.
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-background-timer-throttling');
 
 process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
 
