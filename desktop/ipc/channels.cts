@@ -108,6 +108,8 @@ export const Channels = {
     switched: 'agent-sidebar:switched',
     showContextMenu: 'agent-sidebar:showContextMenu',
     reorder: 'agent-sidebar:reorder',
+    getPanel: 'agent-sidebar:getPanel',
+    setPanel: 'agent-sidebar:setPanel',
   },
   traces: {
     list: 'traces:list',

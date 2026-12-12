@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { Channels } from './ipc/channels.cjs';
-import type { PushMap, PushChannel } from './ipc/schema.js';
+import type { PushMap, PushChannel, SidebarPanel } from './ipc/schema.js';
 import type { AppIpc, TaskRunRead, TraceEvent } from './renderer/ipc-types/index.js';
 
 // --- Helpers ---
@@ -87,6 +87,16 @@ if (isApp) {
     agentIdSync = ipcRenderer.sendSync(Channels.app.getAgentId) ?? null;
   } catch {
     // Silently continue — sendSync may fail if context is not yet ready.
+  }
+
+  let initialSidebarPanelSync: SidebarPanel = 'agent-chat';
+  try {
+    const rawPanel = ipcRenderer.sendSync(Channels.agentSidebar.getPanel);
+    if (rawPanel === null || rawPanel === 'agent-chat' || rawPanel === 'tasks') {
+      initialSidebarPanelSync = rawPanel;
+    }
+  } catch {
+    // Silently continue — fallback to default open panel.
   }
 
   const api = {
@@ -359,6 +369,7 @@ if (isApp) {
       },
     },
     agentSidebar: {
+      initialPanel: initialSidebarPanelSync,
       getInstalled(): Promise<Array<{ agentId: string; name: string; active: boolean; initialized: boolean; backend: 'local' | 'remote' }>> {
         return ipcRenderer.invoke(Channels.agentSidebar.getInstalled);
       },
@@ -382,6 +393,12 @@ if (isApp) {
       },
       reorder(fromIndex: number, toIndex: number): Promise<void> {
         return ipcRenderer.invoke(Channels.agentSidebar.reorder, fromIndex, toIndex);
+      },
+      getPanel(): Promise<SidebarPanel> {
+        return ipcRenderer.invoke(Channels.agentSidebar.getPanel);
+      },
+      setPanel(agentId: string, panel: SidebarPanel): Promise<void> {
+        return ipcRenderer.invoke(Channels.agentSidebar.setPanel, agentId, panel);
       },
       onSwitched(callback: (data: PushMap['agent-sidebar:switched']) => void): () => void {
         return typedOn(Channels.agentSidebar.switched, callback);

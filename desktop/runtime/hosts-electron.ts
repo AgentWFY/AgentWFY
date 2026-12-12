@@ -83,11 +83,21 @@ export function getElectronExternalLauncher(): ExternalLauncher {
   return cachedExternalLauncher
 }
 
-/** RendererPush is per-window. Create one bound to the active WebContents. */
-export function createElectronRendererPush(wc: WebContents): RendererPush {
+/** RendererPush bound to one agent. Always runs `onOpenSessionInChat` so the
+ *  agent's own sidebar panel state is updated, and dispatches the renderer
+ *  event only while that agent is active so a background agent cannot pop open
+ *  another agent's sidebar or inject a foreign session tab into it. */
+export function createElectronRendererPush(opts: {
+  getWebContents: () => WebContents | null
+  isActiveAgent: () => boolean
+  onOpenSessionInChat?: () => void
+}): RendererPush {
   return {
     openSessionInChat: ({ sessionId, label }) => {
-      if (wc.isDestroyed()) return
+      opts.onOpenSessionInChat?.()
+      if (!opts.isActiveAgent()) return
+      const wc = opts.getWebContents()
+      if (!wc || wc.isDestroyed()) return
       const detail = JSON.stringify({ sessionId, label }).replace(/</g, '\\u003c')
       wc.executeJavaScript(
         `window.dispatchEvent(new CustomEvent('agentwfy:open-session-in-chat', { detail: ${detail} }));`,

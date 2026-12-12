@@ -50,6 +50,8 @@ export interface AgentContextFactoryDeps {
   /** Bring the given agent to the foreground — used when the user clicks a
    *  notification a background agent raised. */
   switchAgent: (agentId: string) => void | Promise<void>;
+  /** Record that the given agent requested its chat panel to open. */
+  onOpenSessionInChat: (agentId: string) => void;
   registerTabSender: (webContentsId: number, agentId: string) => void;
   unregisterTabSender: (webContentsId: number) => void;
   onRuntimeDbChange: (agentId: string, change: AgentDbChange) => void;
@@ -184,7 +186,11 @@ export class AgentContextFactory {
         notificationHost: this.createNotificationHost(agentId),
         pageTools,
         getCommandPalette: () => this.deps.getCommandPalette(),
-        rendererPush: createElectronRendererPush(this.deps.getRendererWebContents()!),
+        rendererPush: createElectronRendererPush({
+          getWebContents: this.deps.getRendererWebContents,
+          isActiveAgent: () => this.deps.getActiveAgentId() === agentId,
+          onOpenSessionInChat: () => this.deps.onOpenSessionInChat(agentId),
+        }),
         externalLauncher: getElectronExternalLauncher(),
       },
       createTraceWriter: () => getOrCreateDesktopTraceWriter(agentId),

@@ -7,6 +7,7 @@ import type { AgentDbChange } from '#shared/db/sqlite.js';
 import { setupAgentChatPump } from './ipc/agent-sessions.js';
 import { storeSet } from './ipc/store.js';
 import { getAgentMeta, getRemoteAgentCacheRoot, removeAgentMeta } from './agent-meta.js';
+import { SidebarPanelState, type SidebarPanel } from './sidebar-panel-state.js';
 import { isDefaultAgentPath } from './agent-manager.js';
 import { scheduleBackup, rescheduleBackupForAgent } from '#shared/backup-scheduler.js';
 import { scheduleCleanup, rescheduleCleanupForAgent } from '#shared/cleanup-scheduler.js';
@@ -29,6 +30,7 @@ export interface AgentOrchestratorDeps {
   applyTrafficLightVisibility: () => void;
   dispatchRendererEvent: (eventName: string, detail?: unknown) => void;
   getIsZenMode: () => boolean;
+  setSidebarOpen: (open: boolean) => void;
   actionRegistry: ActionRegistry;
 }
 
@@ -39,6 +41,7 @@ export class AgentOrchestrator {
   private switchGeneration = 0;
   private switchSupersedeListeners = new Set<() => void>();
   private persistedAgentIds: string[] = [];
+  private sidebarPanelState = new SidebarPanelState();
   private tabSenderMap = new Map<number, string>();
   private pendingInits = new Map<string, Promise<AgentContext>>();
   private defaultViewOpenPromises = new Map<string, Promise<void>>();
@@ -280,6 +283,10 @@ export class AgentOrchestrator {
     }
     ctx.tabViewManager.activateViews();
     await this.openDefaultViewForContext(ctx);
+    if (this.activeAgentId === agentId) {
+      const nextPanel = this.getActiveSidebarPanel();
+      this.deps.setSidebarOpen(nextPanel !== null || this.deps.getIsZenMode());
+    }
     this.pushFullState(ctx);
   }
 
@@ -305,9 +312,10 @@ export class AgentOrchestrator {
     }
     this.persistInstalledAgents();
 
-    // Clear per-agent meta (backend kind, remote config, token reference).
-    // Local agents may not have an entry; removeAgentMeta is a no-op if absent.
+    // Clear per-agent meta (backend kind, remote config, token reference)
+    // and persisted sidebar panel state.
     removeAgentMeta(agentId);
+    this.sidebarPanelState.remove(agentId);
 
     // Delete directory on disk for default agents living in userData
     if (isDefaultAgentPath(agentId)) {
@@ -437,6 +445,8 @@ export class AgentOrchestrator {
   activateFirstAgent(agentId: string): void {
     this.activeAgentId = agentId;
     this.persistInstalledAgents();
+    const panel = this.getActiveSidebarPanel();
+    this.deps.setSidebarOpen(panel !== null || this.deps.getIsZenMode());
   }
 
   /** Push all state, start triggers, and open default view for the active agent (call after renderer loads). */
@@ -457,6 +467,16 @@ export class AgentOrchestrator {
 
   getActiveAgentId(): string | null {
     return this.activeAgentId;
+  }
+
+  getActiveSidebarPanel(): SidebarPanel {
+    if (!this.activeAgentId) return 'agent-chat';
+    return this.sidebarPanelState.resolve(this.activeAgentId, this.getActiveCacheRoot());
+  }
+
+  setSidebarPanel(agentId: string, panel: SidebarPanel): void {
+    if (!this.persistedAgentIds.includes(agentId) && !this.agentContexts.has(agentId)) return;
+    this.sidebarPanelState.set(agentId, panel);
   }
 
   getActiveCacheRoot(): string | null {
@@ -622,6 +642,7 @@ export class AgentOrchestrator {
     }
     this.activeAgentId = null;
     this.persistedAgentIds = [];
+    this.sidebarPanelState.clearSession();
   }
 
   // --- Private helpers ---
@@ -668,6 +689,7 @@ export class AgentOrchestrator {
     this.deps.sendToRenderer(Channels.agentSidebar.switched, {
       agentId: this.activeAgentId,
       agents: this.getInstalledAgentsList(),
+      sidebarPanel: this.getActiveSidebarPanel(),
     });
   }
 

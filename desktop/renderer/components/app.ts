@@ -1,5 +1,6 @@
 import { SystemConfigKeys } from '#shared/system-config/keys.js'
-import { listen } from '../events.js'
+import { listen, type DesktopEventMap } from '../events.js'
+import type { SidebarPanel } from '../ipc-types/index.js'
 
 const SIDEBAR_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
   <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
@@ -22,8 +23,16 @@ function isTruthyConfig(value: unknown): boolean {
   return v === 'true' || v === '1' || v === 'yes'
 }
 
+function parseSidebarPanel(value: unknown): SidebarPanel | undefined {
+  if (value === null || value === 'agent-chat' || value === 'tasks') {
+    return value
+  }
+  return undefined
+}
+
 export class TlApp extends HTMLElement {
-  private activeSidebarPanel: string | null = 'agent-chat'
+  private currentAgentId: string | null = null
+  private activeSidebarPanel: SidebarPanel = 'agent-chat'
   private sidebarEl!: HTMLDivElement
   private sidebarTopEl!: HTMLDivElement
   private sidebarSwitcherEl!: HTMLDivElement
@@ -42,7 +51,7 @@ export class TlApp extends HTMLElement {
   private isStatusLineHidden = false
   private isTabsHidden = false
   private isTrafficLightsHidden = false
-  private isInitialChromeConfigLoad = true
+  private chromeConfigSeq = 0
   private headerEl!: HTMLDivElement
   private rootEl!: HTMLDivElement
   private agentSidebarEl!: HTMLElement
@@ -56,29 +65,58 @@ export class TlApp extends HTMLElement {
   private isChatShown = false
   private reportedSidebarOpen: boolean | null = null
 
-  private openPanel(panel: string) {
+  /** Effective visible panel: zen mode displays chat even if this agent's saved panel is closed. */
+  private getVisibleSidebarPanel(): SidebarPanel {
+    return this.activeSidebarPanel ?? (this.isZenMode ? 'agent-chat' : null)
+  }
+
+  private setActiveSidebarPanel(panel: SidebarPanel) {
+    this.activeSidebarPanel = panel
+    if (this.currentAgentId) {
+      void window.ipc?.agentSidebar?.setPanel(this.currentAgentId, panel)
+    }
+  }
+
+  private openPanel(panel: 'agent-chat' | 'tasks') {
     if (this.activeSidebarPanel !== panel) {
-      this.activeSidebarPanel = panel
+      this.setActiveSidebarPanel(panel)
       this.updateSidebar()
     }
   }
 
-  private togglePanel(panel: string) {
-    this.activeSidebarPanel = this.activeSidebarPanel === panel ? null : panel
-    this.updateSidebar()
-  }
-
-  private toggleSidebar = () => {
-    if (this.activeSidebarPanel) {
-      this.activeSidebarPanel = null
-    } else {
-      this.activeSidebarPanel = 'agent-chat'
+  private closePanel() {
+    this.setActiveSidebarPanel(null)
+    if (this.isZenMode) {
+      if (window.ipc?.zenMode) {
+        void window.ipc.zenMode.set(false)
+        return  // updateSidebar will be called again from onZenModeChanged
+      }
+      this.isZenMode = false
     }
     this.updateSidebar()
   }
 
+  private togglePanel(panel: 'agent-chat' | 'tasks') {
+    if (this.getVisibleSidebarPanel() === panel) {
+      this.closePanel()
+    } else {
+      this.setActiveSidebarPanel(panel)
+      this.updateSidebar()
+    }
+  }
+
+  private toggleSidebar = () => {
+    if (this.getVisibleSidebarPanel()) {
+      this.closePanel()
+    } else {
+      this.setActiveSidebarPanel('agent-chat')
+      this.updateSidebar()
+    }
+  }
+
   private onPanelToggle = (e: Event) => {
-    this.togglePanel((e as CustomEvent<{ panel: string }>).detail.panel)
+    const panel = parseSidebarPanel((e as CustomEvent<{ panel: string }>).detail?.panel)
+    if (panel) this.togglePanel(panel)
   }
 
   private onToggleAgentChat = () => {
@@ -90,19 +128,18 @@ export class TlApp extends HTMLElement {
   }
 
   private onOpenSidebarPanel = ({ panel }: { panel: string }) => {
-    this.openPanel(panel)
+    const parsed = parseSidebarPanel(panel)
+    if (parsed) this.openPanel(parsed)
   }
 
   private onZenModeChanged = (isZen: boolean) => {
-    if (isZen && !this.activeSidebarPanel) {
-      this.activeSidebarPanel = 'agent-chat'
-    }
+    if (isZen === this.isZenMode) return
     this.isZenMode = isZen
     this.updateSidebar()
   }
 
   private onFocusChatInput = () => {
-    if (this.activeSidebarPanel === 'agent-chat') {
+    if (this.getVisibleSidebarPanel() === 'agent-chat') {
       void window.ipc?.focus.app()
       requestAnimationFrame(() => {
         (this.agentChatEl as any).focusInput?.()
@@ -425,9 +462,9 @@ export class TlApp extends HTMLElement {
     this.sidebarSwitcherEl.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest('.awfy-app-sidebar-switcher-btn') as HTMLElement | null
       if (!btn) return
-      const panel = btn.dataset.panel!
-      if (panel !== this.activeSidebarPanel) {
-        this.activeSidebarPanel = panel
+      const panel = parseSidebarPanel(btn.dataset.panel)
+      if (panel && panel !== this.activeSidebarPanel) {
+        this.setActiveSidebarPanel(panel)
         this.updateSidebar()
       }
     })
@@ -491,6 +528,11 @@ export class TlApp extends HTMLElement {
       this.headerEl.appendChild(tabsComponent.tabBarEl)
     }
 
+    // Restore initial agent identity & per-agent sidebar panel state before first paint
+    this.currentAgentId = window.ipc?.agentId ?? null
+    const initialPanel = parseSidebarPanel(window.ipc?.agentSidebar?.initialPanel)
+    this.activeSidebarPanel = initialPanel !== undefined ? initialPanel : 'agent-chat'
+
     // Event listeners
     this.addEventListener('panel-toggle', this.onPanelToggle)
     this.eventUnsubs.push(
@@ -504,13 +546,13 @@ export class TlApp extends HTMLElement {
     this.unlistenZenMode = window.ipc?.zenMode?.onChanged(this.onZenModeChanged) ?? null
     // Three triggers: IPC settingChanged (global config writes),
     // config-db-changed (agent-DB config writes), agent-switched (DB swap).
-    this.loadChromeConfig()
+    void this.loadChromeConfig()
     this.unlistenSettingChanged = window.ipc?.onSettingChanged(({ key }) => {
       if (!CHROME_CONFIG_KEYS.has(key)) return
-      this.loadChromeConfig()
+      void this.loadChromeConfig()
     }) ?? null
 
-    // Sync initial sidebar state (open chat panel by default)
+    // Sync initial sidebar state
     this.updateSidebar()
   }
 
@@ -527,13 +569,8 @@ export class TlApp extends HTMLElement {
   }
 
   private updateSidebar() {
-    const isOpen = !!this.activeSidebarPanel
-
-    // Exit zen mode when sidebar is closed
-    if (!isOpen && this.isZenMode) {
-      window.ipc?.zenMode?.set(false)
-      return  // updateSidebar will be called again from onZenModeChanged
-    }
+    const visiblePanel = this.getVisibleSidebarPanel()
+    const isOpen = !!visiblePanel
 
     // Zen mode + sidebar open/close
     this.rootEl.classList.toggle('zen-mode', this.isZenMode)
@@ -554,9 +591,9 @@ export class TlApp extends HTMLElement {
     this.headerEl.style.display = this.isTabsHidden ? 'none' : ''
 
     // Panel visibility
-    const agentChatVisible = this.activeSidebarPanel === 'agent-chat'
+    const agentChatVisible = visiblePanel === 'agent-chat'
     this.agentChatEl.classList.toggle('panel-hidden', !agentChatVisible)
-    this.taskPanelEl.classList.toggle('panel-hidden', this.activeSidebarPanel !== 'tasks')
+    this.taskPanelEl.classList.toggle('panel-hidden', visiblePanel !== 'tasks')
 
     // Closing the sidebar hands the keyboard to the page (main does that on
     // the report); opening the chat takes it, or the caret would blink in the
@@ -582,29 +619,28 @@ export class TlApp extends HTMLElement {
     // Switcher active state
     this.sidebarSwitcherEl.querySelectorAll('.awfy-app-sidebar-switcher-btn').forEach(btn => {
       const panel = (btn as HTMLElement).dataset.panel
-      btn.classList.toggle('active', panel === this.activeSidebarPanel)
+      btn.classList.toggle('active', panel === visiblePanel)
     })
 
     window.dispatchEvent(new Event('resize'))
   }
 
   private async loadChromeConfig() {
+    const seq = ++this.chromeConfigSeq
     let nextAgentSidebarHidden = false
     let nextSwitcherHidden = false
     let nextToggleHidden = false
     let nextStatusLineHidden = false
     let nextTabsHidden = false
     let nextTrafficLightsHidden = false
-    let nextHideChatPanelOnStartup = false
     try {
-      const [agentSidebarValue, switcherValue, toggleValue, statusLineValue, tabsValue, trafficLightsValue, hideChatPanelOnStartupValue] = await Promise.all([
+      const [agentSidebarValue, switcherValue, toggleValue, statusLineValue, tabsValue, trafficLightsValue] = await Promise.all([
         window.ipc?.getSetting(SystemConfigKeys.hideAgentSidebar),
         window.ipc?.getSetting(SystemConfigKeys.hidePanelSwitcher),
         window.ipc?.getSetting(SystemConfigKeys.hidePanelToggle),
         window.ipc?.getSetting(SystemConfigKeys.hideStatusLine),
         window.ipc?.getSetting(SystemConfigKeys.hideTabs),
         window.ipc?.getSetting(SystemConfigKeys.hideTrafficLights),
-        window.ipc?.getSetting(SystemConfigKeys.hideChatPanelOnStartup),
       ])
       nextAgentSidebarHidden = isTruthyConfig(agentSidebarValue)
       nextSwitcherHidden = isTruthyConfig(switcherValue)
@@ -612,21 +648,12 @@ export class TlApp extends HTMLElement {
       nextStatusLineHidden = isTruthyConfig(statusLineValue)
       nextTabsHidden = isTruthyConfig(tabsValue)
       nextTrafficLightsHidden = isTruthyConfig(trafficLightsValue)
-      nextHideChatPanelOnStartup = isTruthyConfig(hideChatPanelOnStartupValue)
     } catch {
       // ignore
     }
-    let activeSidebarPanelChanged = false
-    if (this.isInitialChromeConfigLoad) {
-      this.isInitialChromeConfigLoad = false
-      if (nextHideChatPanelOnStartup && this.activeSidebarPanel !== null) {
-        this.activeSidebarPanel = null
-        activeSidebarPanelChanged = true
-      }
-    }
+    if (seq !== this.chromeConfigSeq) return
     if (
-      !activeSidebarPanelChanged
-      && nextAgentSidebarHidden === this.isAgentSidebarHidden
+      nextAgentSidebarHidden === this.isAgentSidebarHidden
       && nextSwitcherHidden === this.isPanelSwitcherHidden
       && nextToggleHidden === this.isPanelToggleHidden
       && nextStatusLineHidden === this.isStatusLineHidden
@@ -645,10 +672,16 @@ export class TlApp extends HTMLElement {
 
   private onConfigDbChanged = ({ key }: { key?: string }) => {
     if (!key || !CHROME_CONFIG_KEYS.has(key)) return
-    this.loadChromeConfig()
+    void this.loadChromeConfig()
   }
 
-  private onAgentSwitched = () => {
-    this.loadChromeConfig()
+  private onAgentSwitched = (detail: DesktopEventMap['agent-switched']) => {
+    const newAgentId = detail.agentId
+    if (newAgentId === this.currentAgentId) return
+    this.currentAgentId = newAgentId
+    const nextPanel = parseSidebarPanel(detail.sidebarPanel)
+    this.activeSidebarPanel = nextPanel !== undefined ? nextPanel : 'agent-chat'
+    this.updateSidebar()
+    void this.loadChromeConfig()
   }
 }

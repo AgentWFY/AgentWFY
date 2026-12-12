@@ -54,7 +54,11 @@ class AgentRegistry {
   private applySwitched(data: SidebarSwitchedPayload): void {
     this.agents = data.agents
     dispatch('agents-changed', { agents: this.agents })
-    dispatch('agent-switched', { agentId: data.agentId, agents: data.agents })
+    dispatch('agent-switched', {
+      agentId: data.agentId,
+      agents: data.agents,
+      sidebarPanel: data.sidebarPanel,
+    })
   }
 }
 

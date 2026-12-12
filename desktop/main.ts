@@ -276,6 +276,8 @@ registerAgentSidebarHandlers({
   removeAgent: (agentId) => windowManager.removeAgent(agentId),
   stopAgent: (agentId) => windowManager.stopAgent(agentId),
   reorderAgents: (fromIndex, toIndex) => windowManager.reorderAgents(fromIndex, toIndex),
+  getSidebarPanel: () => windowManager.getActiveSidebarPanel(),
+  setSidebarPanel: (agentId, panel) => windowManager.setSidebarPanel(agentId, panel),
 });
 registerZenModeHandlers({
   toggleZenMode: () => windowManager.toggleZenMode(),

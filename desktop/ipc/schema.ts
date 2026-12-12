@@ -6,6 +6,7 @@
 // referenced from the CJS preload via `import type`.
 
 import type { TabState, TabViewEvent } from '../tab-view-manager.js'
+import type { SidebarPanel } from '../sidebar-panel-state.js'
 import type { AgentDbChange } from '#shared/db/sqlite.js'
 import type { AgentSnapshot, ChatStreamingPatch } from '#shared/agent/types.js'
 import type { BackendConnectionState, ProviderState } from '#shared/backend/interface.js'
@@ -42,9 +43,12 @@ export interface InstalledAgent {
   remoteStatusText?: string
 }
 
+export type { SidebarPanel }
+
 export interface SidebarSwitchedPayload {
   agentId: string | null
   agents: InstalledAgent[]
+  sidebarPanel: SidebarPanel
 }
 
 export interface SettingChangedPayload {

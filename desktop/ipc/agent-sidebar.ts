@@ -1,5 +1,6 @@
 import { ipcMain, Menu, type BaseWindow, type MenuItemConstructorOptions } from 'electron';
 import { showInstallAgentFromFileDialog, showOpenAgentDialog } from '../agent-manager.js';
+import { parseSidebarPanel, type SidebarPanel } from '../sidebar-panel-state.js';
 import type { InstalledAgent } from './schema.js';
 import { Channels } from './channels.cjs';
 
@@ -11,6 +12,8 @@ interface AgentSidebarHandlerDeps {
   removeAgent: (agentId: string) => Promise<unknown> | unknown;
   stopAgent: (agentId: string) => Promise<unknown> | unknown;
   reorderAgents: (fromIndex: number, toIndex: number) => void;
+  getSidebarPanel: () => SidebarPanel;
+  setSidebarPanel: (agentId: string, panel: SidebarPanel) => void;
 }
 
 export function registerAgentSidebarHandlers(deps: AgentSidebarHandlerDeps): void {
@@ -46,6 +49,21 @@ export function registerAgentSidebarHandlers(deps: AgentSidebarHandlerDeps): voi
 
   ipcMain.handle(Channels.agentSidebar.reorder, async (_event, fromIndex: number, toIndex: number) => {
     deps.reorderAgents(fromIndex, toIndex);
+  });
+
+  ipcMain.on(Channels.agentSidebar.getPanel, (event) => {
+    event.returnValue = deps.getSidebarPanel();
+  });
+
+  ipcMain.handle(Channels.agentSidebar.getPanel, () => {
+    return deps.getSidebarPanel();
+  });
+
+  ipcMain.handle(Channels.agentSidebar.setPanel, (_event, agentId: unknown, panel: unknown) => {
+    if (typeof agentId !== 'string' || !agentId) return;
+    const parsed = parseSidebarPanel(panel);
+    if (parsed === undefined) return;
+    deps.setSidebarPanel(agentId, parsed);
   });
 
   ipcMain.handle(Channels.agentSidebar.showContextMenu, async (_event, agentId: string) => {

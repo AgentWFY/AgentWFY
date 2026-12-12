@@ -14,6 +14,7 @@ import { AgentContextFactory } from './agent-context-factory.js';
 import { AgentOrchestrator } from './agent-orchestrator.js';
 import { ActionRegistry } from './shortcuts/registry.js';
 import { registerBuiltInActions } from './shortcuts/built-in-actions.js';
+import type { SidebarPanel } from './sidebar-panel-state.js';
 import { SystemConfigKeys } from '#shared/system-config/keys.js';
 
 
@@ -111,6 +112,7 @@ class WindowManager {
       handleShortcutAction: (action) => this.handleShortcutAction(action),
       getActiveAgentId: () => this.orchestrator.getActiveAgentId(),
       switchAgent: (id) => this.orchestrator.switchAgent(id),
+      onOpenSessionInChat: (agentId) => this.orchestrator.setSidebarPanel(agentId, 'agent-chat'),
       registerTabSender: (id, root) => this.orchestrator.registerTabSender(id, root),
       unregisterTabSender: (id) => this.orchestrator.unregisterTabSender(id),
       onRuntimeDbChange: (root, change) => this.orchestrator.onRuntimeDbChange(root, change),
@@ -132,6 +134,7 @@ class WindowManager {
         this.rendererBridge?.dispatchRendererCustomEvent(name, detail);
       },
       getIsZenMode: () => this.isZenMode,
+      setSidebarOpen: (open) => this.focusManager.setSidebarOpen(open),
       actionRegistry: this.actionRegistry,
     });
   }
@@ -435,6 +438,7 @@ class WindowManager {
     for (const ctx of this.orchestrator.getAllContexts()) {
       ctx.tabViewManager.setAllTabsCollapsed(value);
     }
+    this.focusManager.setSidebarOpen(value || this.orchestrator.getActiveSidebarPanel() !== null);
     this.focusManager.sync();
     this.sendToRenderer(Channels.zenMode.changed, this.isZenMode);
   }
@@ -557,6 +561,8 @@ class WindowManager {
   stopAgent(agentId: string) { return this.orchestrator.stopAgent(agentId); }
   reorderAgents(fromIndex: number, toIndex: number) { this.orchestrator.reorderAgents(fromIndex, toIndex); }
   getInstalledAgentsList() { return this.orchestrator.getInstalledAgentsList(); }
+  getActiveSidebarPanel(): SidebarPanel { return this.orchestrator.getActiveSidebarPanel(); }
+  setSidebarPanel(agentId: string, panel: SidebarPanel): void { this.orchestrator.setSidebarPanel(agentId, panel); }
 
 }
 

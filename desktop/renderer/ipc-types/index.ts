@@ -23,6 +23,7 @@ import type {
   ProviderState,
   SessionLivePatch,
   SettingChangedPayload,
+  SidebarPanel,
   SidebarSwitchedPayload,
   TaskRunFinishedPayload,
   TaskRunLogPayload,
@@ -37,6 +38,7 @@ export type {
   SessionLivePatch,
   InstalledAgent,
   SettingChangedPayload,
+  SidebarPanel,
   SidebarSwitchedPayload,
   TaskRunFinishedPayload,
   TaskRunLogPayload,
@@ -102,6 +104,7 @@ export interface PreviewCursorApi {
 }
 
 export interface AgentSidebarApi {
+  initialPanel: SidebarPanel
   getInstalled(): Promise<InstalledAgent[]>
   switch(agentId: string): Promise<void>
   add(): Promise<string | null>
@@ -110,6 +113,8 @@ export interface AgentSidebarApi {
   stop(agentId: string): Promise<void>
   showContextMenu(agentId: string): Promise<void>
   reorder(fromIndex: number, toIndex: number): Promise<void>
+  getPanel(): Promise<SidebarPanel>
+  setPanel(agentId: string, panel: SidebarPanel): Promise<void>
   onSwitched(callback: (data: SidebarSwitchedPayload) => void): () => void
 }
 

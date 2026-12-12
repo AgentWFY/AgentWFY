@@ -1,6 +1,7 @@
 import type {
   AgentDbChange,
   InstalledAgent,
+  SidebarPanel,
   TabData,
 } from './ipc-types/index.js'
 import type { AgentSessionState } from './services/agent-session.js'
@@ -20,7 +21,7 @@ export interface DesktopEventMap {
 
   // Facts
   'agents-changed': { agents: InstalledAgent[] }
-  'agent-switched': { agentId: string | null; agents: InstalledAgent[] }
+  'agent-switched': { agentId: string | null; agents: InstalledAgent[]; sidebarPanel: SidebarPanel }
   'agent-state-changed': {
     state: Readonly<AgentSessionState>
     changedKeys: Array<keyof AgentSessionState>
