@@ -9,4 +9,5 @@ export interface PagesApi {
   closePage(request: unknown): Promise<void>
   reloadPage(request: unknown): Promise<PageHostInfo>
   getHeadlessCount(): Promise<number>
+  onHeadlessCountChanged(callback: (count: number) => void): () => void
 }

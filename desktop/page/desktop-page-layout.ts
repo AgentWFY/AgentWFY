@@ -1,44 +1,36 @@
-import { webContents } from 'electron';
-import type { BaseWindow, Rectangle, View, WebContents, WebContentsView } from 'electron';
+import type { BaseWindow, Rectangle, WebContents } from 'electron';
+import type { DesktopPageStage } from './desktop-page-stage.js';
 import type { TabData, TabViewState } from './desktop-page-types.js';
 
-export const FALLBACK_VIEW_WIDTH = 1280;
-export const FALLBACK_VIEW_HEIGHT = 720;
-export const ZERO_BOUNDS: Rectangle = { x: 0, y: 0, width: 0, height: 0 };
-
-// Far-negative origin for capturePage's forced paint. Any realistic desktop
-// window fits inside a 30k pixel half-plane around the origin, so painting
-// at this coordinate is guaranteed off-screen.
-export const CAPTURE_OFFSCREEN_OFFSET = -30000;
-
-// How long after attaching a page view we keep handing focus back to whoever
-// held it. Chromium's focus steal lands within a few milliseconds; anything
-// later is a real user interaction and is left alone.
-const ATTACH_FOCUS_GRACE_MS = 250;
+export { FALLBACK_VIEW_HEIGHT, FALLBACK_VIEW_WIDTH } from './desktop-page-stage.js';
 
 interface DesktopPageLayoutDeps {
   getMainWindow: () => BaseWindow | null;
-  getOverlayViews?: () => ReadonlyArray<WebContentsView>;
+  getStage: () => DesktopPageStage;
   getSelectedTabId: () => string | null;
   getTabById: (tabId: string) => TabData | undefined;
   getTabViewState: (tabId: string) => TabViewState | undefined;
   listTabViewStates: () => Iterable<TabViewState>;
 }
 
+/**
+ * Per-agent client-tab placement policy backed by the shared window-level
+ * DesktopPageStage.
+ *
+ * Only client tabs (`state.view !== null`) participate in layout. Headless
+ * pages live in their own offscreen BrowserWindows and never touch mainWindow.
+ */
 export class DesktopPageLayout {
   private readonly deps: DesktopPageLayoutDeps;
-  private selectedBounds: Rectangle | null = null;
-  // True while setAllTabsCollapsed has forced every view to 0x0 (zen mode,
-  // app hidden). Placement paths must be no-ops while this is set, or a
-  // keyboard shortcut or agent switch would re-expand the selected page.
+  // Per-agent remembered tab area bounds so switching between agents with
+  // different sidebar states (open vs closed) doesn't briefly paint a tab
+  // across the incoming agent's sidebar before the renderer measures layout.
+  private agentTabAreaBounds: Rectangle | null = null;
+  // True while zen mode hides the tab area. Placement paths keep every tab
+  // parked in Layer 0 (behind rendererView) at real non-zero bounds.
   private collapsed = false;
-  // True only for the agent currently shown in the window. All
-  // WebContentsViews share mainWindow.contentView.children, so inactive
-  // managers keep client pages at 0x0 bounds.
+  // True only for the agent currently displayed in mainWindow.
   private isActive = false;
-  // Pages whose attach-time focus steal is still being undone. A focus event
-  // on one of these is Chromium's doing, not the user's.
-  private readonly attachFocusGuards = new WeakSet<WebContents>();
 
   constructor(deps: DesktopPageLayoutDeps) {
     this.deps = deps;
@@ -47,125 +39,156 @@ export class DesktopPageLayout {
   describeState(): {
     selectedTabId: string | null;
     selectedBounds: Rectangle | null;
+    rendererZIndex: number;
     totalChildren: number;
     tabs: Array<{
       tabId: string;
       viewName: string;
+      headless: boolean;
       bounds: Rectangle;
       zIndex: number;
       visible: boolean;
       isSelected: boolean;
+      onStage: boolean;
     }>;
   } {
     const mainWindow = this.deps.getMainWindow();
+    const stage = this.deps.getStage();
     const children = mainWindow && !mainWindow.isDestroyed() ? mainWindow.contentView.children : [];
+    const rendererZIndex = stage.getRendererZIndex();
     const selectedTabId = this.deps.getSelectedTabId();
-    const tabs = Array.from(this.deps.listTabViewStates()).map((state) => ({
-      tabId: state.tabId,
-      viewName: state.viewName,
-      bounds: state.view.getBounds(),
-      zIndex: children.indexOf(state.view),
-      visible: state.view.getVisible(),
-      isSelected: state.tabId === selectedTabId,
-    }));
+
+    const tabs = Array.from(this.deps.listTabViewStates()).map((state) => {
+      if (state.headless || !state.view) {
+        const [w, h] = state.headlessWindow && !state.headlessWindow.isDestroyed()
+          ? state.headlessWindow.getContentSize()
+          : [0, 0];
+        return {
+          tabId: state.tabId,
+          viewName: state.viewName,
+          headless: true,
+          bounds: { x: 0, y: 0, width: w, height: h },
+          zIndex: -1,
+          visible: false,
+          isSelected: false,
+          onStage: false,
+        };
+      }
+
+      const zIndex = children.indexOf(state.view);
+      return {
+        tabId: state.tabId,
+        viewName: state.viewName,
+        headless: false,
+        bounds: state.view.getBounds(),
+        zIndex,
+        visible: state.view.getVisible(),
+        isSelected: state.tabId === selectedTabId,
+        onStage: zIndex >= 0 && rendererZIndex >= 0 && zIndex > rendererZIndex,
+      };
+    });
+
     return {
       selectedTabId,
-      selectedBounds: this.selectedBounds,
+      selectedBounds: this.getSelectedBounds(),
+      rendererZIndex,
       totalChildren: children.length,
       tabs,
     };
   }
 
   getSelectedBounds(): Rectangle | null {
-    return this.selectedBounds;
+    return this.agentTabAreaBounds
+      ? { ...this.agentTabAreaBounds }
+      : this.deps.getStage().getTabAreaBounds();
   }
 
-  /** Whether the selected page is drawn at all — false for an agent that is
-   *  not the one in the window, and while zen mode collapses every page. */
+  /** Whether the selected page is drawn at all — false for an inactive agent
+   *  and while zen mode has parked every page behind rendererView. */
   isShowingPages(): boolean {
     return this.isActive && !this.collapsed;
   }
 
   isUndoingAttachFocus(contents: WebContents): boolean {
-    return this.attachFocusGuards.has(contents);
+    return this.deps.getStage().isUndoingAttachFocus(contents);
   }
 
-  defaultContentBounds(): Rectangle {
-    const mainWindow = this.deps.getMainWindow();
-    const [w, h] = mainWindow && !mainWindow.isDestroyed()
-      ? mainWindow.getContentSize()
-      : [FALLBACK_VIEW_WIDTH, FALLBACK_VIEW_HEIGHT];
-    return { x: 0, y: 0, width: w, height: h };
-  }
+  /** Place a newly opened or newly selected client tab according to current agent/zen state. */
+  placeClientTab(state: TabViewState, shouldSelect: boolean): void {
+    if (state.headless || !state.view) return;
+    const stage = this.deps.getStage();
 
-  headlessBounds(tab: TabData): Rectangle {
-    const viewport = tab.viewport ?? { width: FALLBACK_VIEW_WIDTH, height: FALLBACK_VIEW_HEIGHT };
-    return {
-      x: CAPTURE_OFFSCREEN_OFFSET,
-      y: CAPTURE_OFFSCREEN_OFFSET,
-      width: viewport.width,
-      height: viewport.height,
-    };
-  }
-
-  applyTabViewPlacement(state: TabViewState, bounds: Rectangle, visible: boolean): void {
-    this.attachTabViewToWindow(state);
-
-    const tab = this.deps.getTabById(state.tabId);
-    if (tab?.headless) {
-      state.view.setBounds(this.headlessBounds(tab));
-      state.view.setVisible(true);
-      return;
-    }
-
-    if (!this.isActive) {
-      state.view.setBounds(ZERO_BOUNDS);
-      return;
-    }
-
-    if (visible) {
-      if (this.collapsed) {
-        return;
-      }
-      const changed =
-        !this.selectedBounds ||
-        this.selectedBounds.x !== bounds.x ||
-        this.selectedBounds.y !== bounds.y ||
-        this.selectedBounds.width !== bounds.width ||
-        this.selectedBounds.height !== bounds.height;
-      if (changed) {
-        this.selectedBounds = bounds;
-        for (const other of this.deps.listTabViewStates()) {
-          if (other !== state) other.view.setBounds(this.parkedBounds(other, bounds));
-        }
-      }
-      this.bringToFront(state);
+    if (shouldSelect && this.isShowingPages()) {
+      stage.showOnStage(state.view, this.getSelectedBounds(), {
+        allowReplacingOwnPageFocus: true,
+        isSameAgentPage: (wc) => this.isOwnPage(wc),
+      });
     } else {
-      state.view.setBounds(bounds);
-      state.view.setVisible(true);
+      stage.parkInBackground(state.view, this.getSelectedBounds());
+    }
+  }
 
-      if (state.tabId === this.deps.getSelectedTabId()) {
-        for (const other of this.deps.listTabViewStates()) {
-          if (other !== state) {
-            other.view.setBounds(this.parkedBounds(other, ZERO_BOUNDS));
-          }
-        }
-      } else {
-        const selectedId = this.deps.getSelectedTabId();
-        const selected = selectedId ? this.deps.getTabViewState(selectedId) : undefined;
-        if (selected) {
-          this.bringToFront(selected);
-        }
-      }
+  /** Handle a renderer-reported bounds sync for a client tab. */
+  applyRendererBounds(state: TabViewState, bounds: Rectangle, visible: boolean): void {
+    if (state.headless || !state.view) return;
+    const stage = this.deps.getStage();
+
+    // Ignore stale bounds updates from an inactive agent.
+    if (!this.isActive) return;
+
+    // Only the currently selected client tab governs the on-stage viewport.
+    // Non-selected tabs stay parked in Layer 0 at their real viewport size
+    // (never collapsed to 0x0 and never allowed to hijack Layer 2 via a stale
+    // visible:true IPC frame).
+    if (state.tabId !== this.deps.getSelectedTabId()) {
+      stage.parkInBackground(state.view);
+      return;
+    }
+
+    if (this.collapsed) {
+      stage.parkInBackground(state.view);
+      return;
+    }
+
+    if (visible && bounds.width > 0 && bounds.height > 0) {
+      this.agentTabAreaBounds = { ...bounds };
+      stage.setTabAreaBounds(bounds);
+      stage.showOnStage(state.view, bounds, {
+        allowReplacingOwnPageFocus: true,
+        isSameAgentPage: (wc) => this.isOwnPage(wc),
+      });
+    } else {
+      // Selected tab area is hidden or squeezed below minimum width (e.g. wide
+      // sidebar drag): park behind rendererView without collapsing viewport to 0x0.
+      stage.parkInBackground(state.view);
     }
   }
 
   promoteSelectedToFront(): void {
+    const stage = this.deps.getStage();
+    if (!this.isShowingPages()) {
+      if (this.isActive) {
+        stage.clearStage();
+      }
+      return;
+    }
+
     const selectedTabId = this.deps.getSelectedTabId();
-    if (!selectedTabId) return;
+    if (!selectedTabId) {
+      stage.clearStage();
+      return;
+    }
+
     const state = this.deps.getTabViewState(selectedTabId);
-    if (!state) return;
-    this.applyTabViewPlacement(state, this.selectedBounds ?? this.defaultContentBounds(), true);
+    if (!state || state.headless || !state.view) {
+      stage.clearStage();
+      return;
+    }
+
+    stage.showOnStage(state.view, this.getSelectedBounds(), {
+      allowReplacingOwnPageFocus: true,
+      isSameAgentPage: (wc) => this.isOwnPage(wc),
+    });
   }
 
   activateViews(): void {
@@ -175,127 +198,42 @@ export class DesktopPageLayout {
 
   deactivateViews(): void {
     this.isActive = false;
-    this.zeroAllViewBounds();
+    const stage = this.deps.getStage();
+    for (const state of this.deps.listTabViewStates()) {
+      if (!state.headless && state.view) {
+        stage.parkInBackground(state.view);
+      }
+    }
   }
 
   setAllTabsCollapsed(collapsed: boolean): void {
     this.collapsed = collapsed;
     if (collapsed) {
-      this.zeroAllViewBounds();
-    } else if (this.isActive && this.selectedBounds) {
-      for (const state of this.deps.listTabViewStates()) {
-        state.view.setBounds(this.parkedBounds(state, this.selectedBounds));
+      if (this.isActive) {
+        this.deps.getStage().clearStage();
+      } else {
+        const stage = this.deps.getStage();
+        for (const state of this.deps.listTabViewStates()) {
+          if (!state.headless && state.view) {
+            stage.parkInBackground(state.view);
+          }
+        }
       }
+    } else if (this.isActive) {
       this.promoteSelectedToFront();
     }
   }
 
-  zeroAllViewBounds(): void {
-    for (const state of this.deps.listTabViewStates()) {
-      state.view.setBounds(this.parkedBounds(state, ZERO_BOUNDS));
+  detachClientTab(state: TabViewState): void {
+    if (state.view) {
+      this.deps.getStage().detachView(state.view);
     }
-  }
-
-  // Where a view sits when it is not the one being shown. Headless pages are
-  // never part of the visible stack: they keep their own off-screen viewport,
-  // because handing them the tab area's rect both reflows a page the caller
-  // asked for at a specific size and parks it inside the visible region,
-  // where it shows through whenever nothing is stacked on top.
-  private parkedBounds(state: TabViewState, fallback: Rectangle): Rectangle {
-    const tab = this.deps.getTabById(state.tabId);
-    return tab?.headless ? this.headlessBounds(tab) : fallback;
-  }
-
-  private attachTabViewToWindow(state: TabViewState): void {
-    const mainWindow = this.deps.getMainWindow();
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      return;
-    }
-
-    if (mainWindow.contentView.children.includes(state.view)) {
-      return;
-    }
-
-    // Attaching a freshly created WebContentsView makes Chromium hand it
-    // native focus, which pulls the caret out of whatever the user was typing
-    // in — the chat input goes dead every time a background session opens a
-    // page. The steal lands a few milliseconds *after* addChildView returns, so
-    // a synchronous re-focus can't beat it: watch for the new view taking focus
-    // and hand it straight back. The listener is armed only briefly, so a real
-    // click into the page — the one legitimate way a brand-new page takes
-    // focus — still wins.
-    const previouslyFocused = webContents.getFocusedWebContents();
-    const newContents = state.view.webContents;
-
-    try {
-      mainWindow.contentView.addChildView(state.view);
-    } catch {
-      // defensive: Electron may still consider it a child
-    }
-
-    if (!previouslyFocused || previouslyFocused === newContents) {
-      return;
-    }
-
-    const restoreFocus = () => {
-      clearTimeout(disarm);
-      this.attachFocusGuards.delete(newContents);
-      if (previouslyFocused.isDestroyed()) return;
-      if (webContents.getFocusedWebContents() !== newContents) return;
-      // Focus was on the page this one just replaced on screen: it belongs
-      // here now, not on a page nobody can see.
-      if (state.tabId === this.deps.getSelectedTabId() && this.isOwnPage(previouslyFocused)) return;
-      previouslyFocused.focus();
-    };
-    const disarm = setTimeout(() => {
-      this.attachFocusGuards.delete(newContents);
-      if (!newContents.isDestroyed()) {
-        newContents.removeListener('focus', restoreFocus);
-      }
-    }, ATTACH_FOCUS_GRACE_MS);
-    this.attachFocusGuards.add(newContents);
-    newContents.once('focus', restoreFocus);
   }
 
   private isOwnPage(contents: WebContents): boolean {
     for (const state of this.deps.listTabViewStates()) {
-      if (state.view.webContents === contents) return true;
+      if (state.webContents === contents) return true;
     }
     return false;
-  }
-
-  private bringToFront(state: TabViewState): void {
-    const mainWindow = this.deps.getMainWindow();
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      return;
-    }
-
-    if (this.collapsed || !this.isActive) {
-      return;
-    }
-
-    state.view.setBounds(this.selectedBounds ?? this.defaultContentBounds());
-    state.view.setVisible(true);
-
-    const children = mainWindow.contentView.children;
-    const currentIndex = children.indexOf(state.view);
-    if (currentIndex < 0) return;
-
-    const overlayViews = this.deps.getOverlayViews?.() ?? [];
-    const overlaySet = new Set<View>(overlayViews);
-    const aboveTab = children.slice(currentIndex + 1);
-    if (aboveTab.every(c => overlaySet.has(c))) return;
-
-    const overlaysOrdered = children.filter(c => overlaySet.has(c));
-    try {
-      mainWindow.contentView.removeChildView(state.view);
-      mainWindow.contentView.addChildView(state.view);
-      for (const overlay of overlaysOrdered) {
-        mainWindow.contentView.removeChildView(overlay);
-        mainWindow.contentView.addChildView(overlay);
-      }
-    } catch {
-      // defensive: a view may have been detached concurrently
-    }
   }
 }

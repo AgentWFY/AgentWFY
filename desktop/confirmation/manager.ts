@@ -7,6 +7,9 @@ export interface ConfirmationManagerDeps {
   getMainWindow: () => BaseWindow | null
   /** Hand the keyboard back to the page or the app's UI, whichever had it. */
   restoreFocus: () => void
+  /** True while DesktopPageStage is restoring focus to this overlay after a
+   *  background tab stole native focus during navigation. */
+  isRestoringFocus?: (contents: Electron.WebContents) => boolean
 }
 
 export interface ConfirmationOptions {
@@ -86,6 +89,28 @@ export class ConfirmationManager {
 
     this.view.setBackgroundColor('#00000000')
     this.view.setVisible(false)
+
+    // Dismiss when focus moves elsewhere within the same window, while ignoring
+    // whole-window OS blur (user switched apps) and brief focus steals from
+    // background Layer 0 tabs that DesktopPageStage immediately restores.
+    const checkBlurDismiss = (retriesLeft: number) => {
+      if (!this.view || this.view.webContents.isDestroyed()) return
+      if (!this.view.getVisible()) return
+      const win = this.deps.getMainWindow()
+      if (!win || win.isDestroyed()) return
+      if (this.view.webContents.isFocused()) return
+      if (retriesLeft > 0 && this.deps.isRestoringFocus?.(this.view.webContents)) {
+        setTimeout(() => checkBlurDismiss(retriesLeft - 1), 50)
+        return
+      }
+      if (win.isFocused()) {
+        this.hide()
+      }
+    }
+    this.view.webContents.on('blur', () => {
+      setTimeout(() => checkBlurDismiss(3), 0)
+    })
+
     mainWindow.contentView.addChildView(this.view)
     this.applyBounds(this.resolveContentBounds())
 

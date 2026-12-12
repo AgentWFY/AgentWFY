@@ -159,9 +159,9 @@ command palette: Add Agent → Add Remote Agent.
 ./scripts/preview --inspect tabs <name>
 ```
 
-`visible: true` in the `--inspect tabs` output just means `WebContentsView.setVisible(true)` — a tab with `bounds: {0,0,0,0}` is fully collapsed and draws nothing, but still reports visible. Trust the bounds first.
+`visible: true` in the `--inspect tabs` output just means `WebContentsView.setVisible(true)`. Client tabs live in a layered stack around `rendererView` (`rendererZIndex`): only the active agent's selected tab (when not in zen mode) sits above `rendererView` (`onStage: true`, `zIndex > rendererZIndex`). All background client tabs sit strictly behind `rendererView` (`onStage: false`, `zIndex < rendererZIndex`) at real non-zero viewport bounds, and headless pages live in separate offscreen `BrowserWindow`s (`zIndex: -1`, `headless: true`, `onStage: false`).
 
-**`window.ipc.tabs.describe()` is the bounds/z-order authority.** For occlusion, tab-close, or "wrong tab is visible" bugs, it reports per-tab `bounds`, `zIndex`, `visible`, and `isSelected` straight from `BaseWindow.contentView.children` — the single source of truth for what the compositor will actually draw. `getTabState()` only reports the logical tab list; it doesn't see z-order. `--inspect tabs` is a thin wrapper around `describe`. Prefer it when debugging any visibility mismatch.
+**`window.ipc.tabs.describe()` is the bounds/z-order authority.** For occlusion, tab-close, or "wrong tab is visible" bugs, it reports `rendererZIndex` plus per-tab `bounds`, `zIndex`, `visible`, `headless`, `isSelected`, and `onStage` straight from `BaseWindow.contentView.children` — the single source of truth for what the compositor will actually draw. `getTabState()` only reports the logical tab list; it doesn't see z-order. `--inspect tabs` is a thin wrapper around `describe`. Prefer it when debugging any visibility mismatch.
 
 ### Catching transient state (race-condition repros)
 
@@ -389,7 +389,7 @@ await window.ipc.zenMode.set(false)  // disable
 await window.ipc.zenMode.toggle()
 ```
 
-When zen is on, the root element gains the `zen-mode` class and every tab view's bounds collapse to `{0,0,0,0}`. `--inspect tabs` is the authoritative check: all tabs should have zero-sized bounds while zen is active.
+When zen is on, the root element gains the `zen-mode` class and every client tab is parked behind `rendererView` (`onStage: false`, `zIndex < rendererZIndex`) while keeping its real viewport bounds. `--inspect tabs` is the authoritative check: no tab should have `onStage: true` while zen is active.
 
 ## Testing Tips
 

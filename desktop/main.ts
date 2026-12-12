@@ -64,6 +64,12 @@ async function devRebuild(): Promise<void> {
 }
 
 app.commandLine.appendSwitch('disable-features', 'Autofill,AutofillServerCommunication');
+// Keep occluded/background client tabs (stacked below rendererView or when
+// another OS window covers the app) compositing and ticking rAF so agent
+// captures and background views never stall or lose their display surface.
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
 
 process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
 
@@ -587,7 +593,7 @@ app.on('before-quit', (event) => {
 });
 
 app.on('activate', () => {
-  if (BaseWindow.getAllWindows().length === 0) {
+  if (!windowManager.getMainWindow()) {
     createInitialWindow();
   }
 });

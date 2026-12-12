@@ -72,7 +72,6 @@ export class TlTabView extends HTMLElement {
     this.subscribeToTabViewEvents()
 
     window.addEventListener('resize', this.onWindowOrVisibilityChanged)
-    document.addEventListener('visibilitychange', this.onWindowOrVisibilityChanged)
 
     this.render()
 
@@ -108,7 +107,6 @@ export class TlTabView extends HTMLElement {
     }
 
     window.removeEventListener('resize', this.onWindowOrVisibilityChanged)
-    document.removeEventListener('visibilitychange', this.onWindowOrVisibilityChanged)
   }
 
   private initializeUi() {
@@ -238,7 +236,6 @@ export class TlTabView extends HTMLElement {
     const nextBounds = bounds || this.getWrapperBounds()
     const MIN_VISIBLE_SIZE = 40
     return (
-      document.visibilityState === 'visible' &&
       this.offsetParent !== null &&
       nextBounds.width >= MIN_VISIBLE_SIZE &&
       nextBounds.height >= MIN_VISIBLE_SIZE
@@ -270,7 +267,7 @@ export class TlTabView extends HTMLElement {
   }
 
   private syncTabViewBounds() {
-    if (!this._source) {
+    if (!this.isConnected || !this._source) {
       return
     }
 

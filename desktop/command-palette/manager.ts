@@ -39,6 +39,9 @@ export interface CommandPaletteManagerDeps {
   rendererBridge: RendererBridge;
   /** Hand the keyboard back to the page or the app's UI, whichever had it. */
   restoreFocus: () => void;
+  /** True while DesktopPageStage is restoring focus to this overlay after a
+   *  background tab stole native focus during navigation. */
+  isRestoringFocus?: (contents: Electron.WebContents) => boolean;
   /** The user picked a page — it gets the keyboard once the palette closes. */
   focusPage: () => void;
   getTabViewManager: () => TabViewManager;
@@ -370,22 +373,29 @@ export class CommandPaletteManager {
 
     // Close when focus moves elsewhere *within the same window* (click on tab view,
     // sidebar, etc.). Skip closing when the whole window lost OS focus (user
-    // switched apps) — that's detected via mainWindow.isFocused() being false.
+    // switched apps) — that's detected via mainWindow.isFocused() being false —
+    // or while DesktopPageStage is actively restoring focus after a Layer 0
+    // background tab stole native focus during navigation.
+    const checkBlurDismiss = (retriesLeft: number) => {
+      if (!this.view || this.view.webContents.isDestroyed()) return;
+      if (!this.view.getVisible()) return;
+      // A pending pick is a question the agent is blocked on. Dismissing it
+      // because the user clicked somewhere else loses their answer silently,
+      // so it stays up until they pick or press Esc.
+      if (this.pendingPick) return;
+      const mainWindow = this.deps.getMainWindow();
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (this.view.webContents.isFocused()) return;
+      if (retriesLeft > 0 && this.deps.isRestoringFocus?.(this.view.webContents)) {
+        setTimeout(() => checkBlurDismiss(retriesLeft - 1), 50);
+        return;
+      }
+      if (mainWindow.isFocused()) {
+        this.hide({ focusMain: true });
+      }
+    };
     this.view.webContents.on('blur', () => {
-      setTimeout(() => {
-        if (!this.view || this.view.webContents.isDestroyed()) return;
-        if (!this.view.getVisible()) return;
-        // A pending pick is a question the agent is blocked on. Dismissing it
-        // because the user clicked somewhere else loses their answer silently,
-        // so it stays up until they pick or press Esc.
-        if (this.pendingPick) return;
-        const mainWindow = this.deps.getMainWindow();
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        if (this.view.webContents.isFocused()) return;
-        if (mainWindow.isFocused()) {
-          this.hide({ focusMain: true });
-        }
-      }, 0);
+      setTimeout(() => checkBlurDismiss(3), 0);
     });
 
     // Handle keyboard shortcuts when the palette has focus (e.g. Cmd+K to toggle off)

@@ -76,6 +76,7 @@ const CURSOR_HTML = `<!DOCTYPE html>
 export class PreviewCursorManager {
   private view: WebContentsView | null = null;
   private window: BaseWindow;
+  private getRendererView?: () => WebContentsView | null;
   // While visible, re-assert top of z-order every tick. The tab-view
   // manager re-attaches its views (setBounds + addChildView) when the
   // layout changes — e.g. sidebar collapse widens the main area — which
@@ -83,8 +84,9 @@ export class PreviewCursorManager {
   // cursor visibly disappears until the next setPos call re-tops it.
   private topTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(window: BaseWindow) {
+  constructor(window: BaseWindow, getRendererView?: () => WebContentsView | null) {
     this.window = window;
+    this.getRendererView = getRendererView;
   }
 
   private ensureView(): WebContentsView {
@@ -128,15 +130,18 @@ export class PreviewCursorManager {
   private dispatchMouseMove(x: number, y: number): void {
     if (!this.window || this.window.isDestroyed()) return;
     const children = this.window.contentView.children;
-    for (const child of children) {
+    const rendererView = this.getRendererView?.() ?? null;
+    const rendererIdx = rendererView ? children.indexOf(rendererView) : -1;
+    // Skip Layer 0 background tabs stacked below rendererView so synthetic
+    // pointer movement only reaches visible views.
+    for (let i = Math.max(0, rendererIdx); i < children.length; i++) {
+      const child = children[i];
       if (!(child instanceof WebContentsView)) continue;
       if (child === this.view) continue;
+      if (!child.getVisible()) continue;
       const wc = child.webContents;
       if (wc.isDestroyed()) continue;
       const b = child.getBounds();
-      // Inactive tab views are kept setVisible(true) at 0×0 bounds so
-      // captureTab keeps working; skip them so mouseMove only reaches
-      // the views actually under the cursor.
       if (b.width <= 0 || b.height <= 0) continue;
       if (x < b.x || x >= b.x + b.width || y < b.y || y >= b.y + b.height) continue;
       try {

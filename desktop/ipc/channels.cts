@@ -20,6 +20,7 @@ export const Channels = {
     closePage: 'pages:closePage',
     reloadPage: 'pages:reloadPage',
     getHeadlessCount: 'pages:getHeadlessCount',
+    headlessCountChanged: 'pages:headlessCountChanged',
   },
   store: {
     get: 'store:get',

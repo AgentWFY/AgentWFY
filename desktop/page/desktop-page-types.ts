@@ -1,4 +1,4 @@
-import type { WebContentsView } from 'electron';
+import type { BrowserWindow, WebContents, WebContentsView } from 'electron';
 import type { PageCloseAfterIdleMs, PageViewport } from '#shared/page/types.js';
 
 export type TabDataType = 'view' | 'file' | 'url'
@@ -43,8 +43,17 @@ export interface ViewConsoleLogEntry {
 export interface TabViewState {
   tabId: string
   viewName: string
-  view: WebContentsView
+  headless: boolean
+  /** Client tab WebContentsView hosted in mainWindow (null for headless OSR pages). */
+  view: WebContentsView | null
+  /** Dedicated offscreen BrowserWindow for headless pages (null for client tabs). */
+  headlessWindow: BrowserWindow | null
+  /** Underlying WebContents for both client tabs and headless OSR pages. */
+  webContents: WebContents
   logs: ViewConsoleLogEntry[]
+  /** Resolves once the latest loadURL / reload navigation settles. */
+  loadPromise: Promise<void> | null
+  loadSeq: number
 }
 
 export type TabType = TabDataType

@@ -198,6 +198,7 @@ export class TlStatusLine extends HTMLElement {
   private _taskStartedUnsub: (() => void) | null = null
   private _taskFinishedUnsub: (() => void) | null = null
   private _tabsStateUnsub: (() => void) | null = null
+  private _headlessCountUnsub: (() => void) | null = null
 
   constructor() {
     super()
@@ -268,6 +269,8 @@ export class TlStatusLine extends HTMLElement {
     this._taskFinishedUnsub = null
     this._tabsStateUnsub?.()
     this._tabsStateUnsub = null
+    this._headlessCountUnsub?.()
+    this._headlessCountUnsub = null
     if (this.notificationTimeout) clearTimeout(this.notificationTimeout)
   }
 
@@ -371,6 +374,10 @@ export class TlStatusLine extends HTMLElement {
   private subscribeToTabs() {
     this._tabsStateUnsub = window.ipc?.tabs.onStateChanged(() => {
       void this.loadHeadlessTabs()
+    }) ?? null
+    this._headlessCountUnsub = window.ipc?.pages.onHeadlessCountChanged((count) => {
+      this._headlessTabCount = count
+      this.updateHeadlessTabsIndicator()
     }) ?? null
   }
 

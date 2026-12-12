@@ -727,7 +727,7 @@ export class AgentOrchestrator {
   private async doOpenDefaultViewForContext(ctx: AgentContext): Promise<void> {
     try {
       const currentState = ctx.tabViewManager.getState();
-      if (currentState.tabs.length > 0) {
+      if (currentState.tabs.some(t => !t.headless)) {
         this.pendingDefaultViewRetryAgentIds.delete(ctx.agentId);
         return;
       }
@@ -742,7 +742,7 @@ export class AgentOrchestrator {
       }
 
       const state = ctx.tabViewManager.getState();
-      if (state.tabs.length > 0) {
+      if (state.tabs.some(t => !t.headless)) {
         this.pendingDefaultViewRetryAgentIds.delete(ctx.agentId);
         return;
       }

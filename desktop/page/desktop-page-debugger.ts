@@ -1,5 +1,4 @@
 import type { Event as ElectronEvent } from 'electron';
-import type { PageViewport } from '#shared/page/types.js';
 import { PageCdpSubscriptionManager } from '#shared/page/cdp-subscription-manager.js';
 import type { TabViewState } from './desktop-page-types.js';
 
@@ -22,23 +21,36 @@ export class DesktopPageDebugger {
     this.deps = deps;
   }
 
-  applyHeadlessViewport(state: TabViewState, viewport: PageViewport): void {
-    try {
-      this.ensureAttached(state);
-    } catch (err) {
-      console.warn(`[tabs] could not attach debugger to set headless viewport on "${state.tabId}":`, err);
-      return;
+  /**
+   * One-shot CDP Page.captureScreenshot fallback. If the caller didn't already
+   * hold an explicit CDP attachment on this tab, attach temporarily and detach
+   * afterward so screenshots never leak dangling debugger sessions.
+   */
+  async captureScreenshot(tabId: string): Promise<{ data?: unknown }> {
+    const state = await this.deps.resolveReadyTabViewState(tabId);
+    const wc = state.webContents;
+    const dbg = wc.debugger;
+    const hadManagedAttachment = this.attachments.has(tabId);
+    const wasAlreadyAttached = dbg.isAttached();
+
+    if (!wasAlreadyAttached) {
+      dbg.attach('1.3');
     }
-    state.view.webContents.debugger
-      .sendCommand('Emulation.setDeviceMetricsOverride', {
-        width: viewport.width,
-        height: viewport.height,
-        deviceScaleFactor: 1,
-        mobile: false,
-      })
-      .catch((err: unknown) => {
-        console.warn(`[tabs] setDeviceMetricsOverride failed for headless tab "${state.tabId}":`, err);
-      });
+
+    try {
+      return await dbg.sendCommand('Page.captureScreenshot', {
+        format: 'png',
+        captureBeyondViewport: false,
+      }) as { data?: unknown };
+    } finally {
+      if (!hadManagedAttachment && !wasAlreadyAttached && !this.attachments.has(tabId) && !wc.isDestroyed() && dbg.isAttached()) {
+        try {
+          dbg.detach();
+        } catch {
+          // Ignore if already detached concurrently.
+        }
+      }
+    }
   }
 
   async send(request: {
@@ -49,7 +61,7 @@ export class DesktopPageDebugger {
   }): Promise<unknown> {
     const state = await this.deps.resolveReadyTabViewState(request.tabId);
     this.ensureAttached(state);
-    const dbg = state.view.webContents.debugger;
+    const dbg = state.webContents.debugger;
     const params = (request.params ?? {}) as Record<string, unknown>;
     if (request.sessionId) {
       return dbg.sendCommand(request.method, params, request.sessionId);
@@ -99,7 +111,7 @@ export class DesktopPageDebugger {
 
     const state = this.tryResolveTabViewState(tabId);
     if (!state) return;
-    const wc = state.view.webContents;
+    const wc = state.webContents;
     if (wc.isDestroyed()) return;
 
     const dbg = wc.debugger;
@@ -120,7 +132,7 @@ export class DesktopPageDebugger {
       return;
     }
 
-    const dbg = state.view.webContents.debugger;
+    const dbg = state.webContents.debugger;
     if (!dbg.isAttached()) {
       dbg.attach('1.3');
     }

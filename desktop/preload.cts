@@ -150,6 +150,9 @@ if (isApp) {
       getHeadlessCount() {
         return ipcRenderer.invoke(Channels.pages.getHeadlessCount);
       },
+      onHeadlessCountChanged(callback: (count: PushMap['pages:headlessCountChanged']) => void): () => void {
+        return typedOn(Channels.pages.headlessCountChanged, callback);
+      },
     },
     store: {
       get<T = unknown>(key: string): Promise<T> {

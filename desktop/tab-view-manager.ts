@@ -28,13 +28,8 @@ import {
   normalizePageInput,
 } from '#shared/page/page-input.js';
 import { buildInspectElementCode } from '#shared/page/element-inspection.js';
-import {
-  CAPTURE_OFFSCREEN_OFFSET,
-  FALLBACK_VIEW_HEIGHT,
-  FALLBACK_VIEW_WIDTH,
-  DesktopPageLayout,
-  ZERO_BOUNDS,
-} from './page/desktop-page-layout.js';
+import { DesktopPageLayout } from './page/desktop-page-layout.js';
+import type { DesktopPageStage } from './page/desktop-page-stage.js';
 import { DesktopPageDebugger } from './page/desktop-page-debugger.js';
 import { DesktopTabPresenter } from './page/desktop-tab-presenter.js';
 import type {
@@ -60,6 +55,7 @@ export type {
 
 const VIEW_LOG_BUFFER_MAX = 1000;
 const CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS = 1000;
+const CAPTURE_PAGE_RETRY_BUDGET_MS = 2000;
 const CAPTURE_CDP_TIMEOUT_MS = 3000;
 const WEB_CONTENTS_LOG_LEVEL_MAP: Record<string, string> = {
   debug: 'verbose',
@@ -142,7 +138,9 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 
 interface TabViewManagerDeps {
   getMainWindow: () => BaseWindow | null;
+  getPageStage: () => DesktopPageStage;
   sendToRenderer: SendToRenderer;
+  onHeadlessCountChanged?: () => void;
   // A page took focus — tells the window-level focus manager the user is
   // working in it.
   notePageFocused: (contents: WebContents) => void;
@@ -156,10 +154,6 @@ interface TabViewManagerDeps {
   webSession: Electron.Session;
   registerSender?: (webContentsId: number) => void;
   unregisterSender?: (webContentsId: number) => void;
-  // Views that must stay above the selected tab in the window's child
-  // stack (command palette, confirmation dialog, preview cursor).
-  // Invoked once per bringToFront; should be cheap.
-  getOverlayViews?: () => ReadonlyArray<WebContentsView>;
   cacheRoot: string;
 }
 
@@ -180,7 +174,7 @@ export class TabViewManager {
     });
     this.layout = new DesktopPageLayout({
       getMainWindow: this.deps.getMainWindow,
-      getOverlayViews: this.deps.getOverlayViews,
+      getStage: this.deps.getPageStage,
       getSelectedTabId: () => this.presenter.getSelectedTabId(),
       getTabById: (tabId) => this.tabById(tabId),
       getTabViewState: (tabId) => this.tabViewsByTabId.get(tabId),
@@ -218,29 +212,34 @@ export class TabViewManager {
     return this.presenter.getTabData(tabId);
   }
 
-  /** The selected page's WebContents, while it is actually drawn in the window. */
+  /** The selected client page's WebContents, while it is actually drawn in the window. */
   getOnScreenPage(): WebContents | null {
     const selectedTabId = this.presenter.getSelectedTabId();
     if (!selectedTabId || !this.layout.isShowingPages()) return null;
-    if (this.tabById(selectedTabId)?.headless) return null;
-    const wc = this.tabViewsByTabId.get(selectedTabId)?.view.webContents;
+    const state = this.tabViewsByTabId.get(selectedTabId);
+    if (!state || state.headless || !state.view) return null;
+    if (!this.deps.getPageStage().isViewOnStage(state.view)) return null;
+    const wc = state.webContents;
     return wc && !wc.isDestroyed() ? wc : null;
   }
 
-  // Diagnostic snapshot of main-process tab state — per-tab bounds and
-  // z-index directly from the BaseWindow's child list, which isn't
-  // reachable from the renderer. Used by `preview --inspect tabs`.
+  // Diagnostic snapshot of main-process tab state — per-tab bounds, z-index,
+  // and stage membership directly from BaseWindow's child list (plus offscreen
+  // headless pages). Used by `preview --inspect tabs`.
   describeState(): {
     selectedTabId: string | null;
     selectedBounds: Rectangle | null;
+    rendererZIndex: number;
     totalChildren: number;
     tabs: Array<{
       tabId: string;
       viewName: string;
+      headless: boolean;
       bounds: Rectangle;
       zIndex: number;
       visible: boolean;
       isSelected: boolean;
+      onStage: boolean;
     }>;
   } {
     return this.layout.describeState();
@@ -248,50 +247,107 @@ export class TabViewManager {
 
   // --- Tab lifecycle ---
 
-  createTabViewState(tabId: string, viewName: string, options?: { tabType?: TabType }): TabViewState {
-    const mainWindow = this.deps.getMainWindow();
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      throw new Error('Main window is unavailable');
-    }
-
+  private buildWebPreferences(options?: { tabType?: TabType; offscreen?: boolean }): Electron.WebPreferences {
     const isUrlTab = options?.tabType === 'url';
-
     // The preload exposes window.agentwfy only when location.hostname matches
     // this exact host. URL tabs don't receive --agent-host and use the clean
     // webSession (no https protocol interception), keeping real websites on
     // native Chromium networking and unable to reach the agent runtime IPC.
     const expectedAgentHost = agentHostname(this.deps.agentId);
-    const view = new WebContentsView({
-      webPreferences: {
-        preload: path.join(import.meta.dirname, 'preload.cjs'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        webSecurity: isUrlTab,
-        backgroundThrottling: false,
-        session: isUrlTab ? this.deps.webSession : this.deps.viewSession,
-        ...(isUrlTab ? {} : { additionalArguments: [`--agent-host=${expectedAgentHost}`] }),
-      },
-    });
-    view.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#1a1a1a' : '#ffffff');
+    return {
+      preload: path.join(import.meta.dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: isUrlTab,
+      backgroundThrottling: false,
+      ...(options?.offscreen ? { offscreen: true } : {}),
+      session: isUrlTab ? this.deps.webSession : this.deps.viewSession,
+      ...(isUrlTab ? {} : { additionalArguments: [`--agent-host=${expectedAgentHost}`] }),
+    };
+  }
 
+  private createHeadlessWindowState(
+    tabId: string,
+    viewName: string,
+    viewport: PageViewport,
+    options?: { tabType?: TabType },
+  ): TabViewState {
+    // Dedicated offscreen-rendered BrowserWindow: completely isolated from
+    // mainWindow (can never flash, occlude, or steal focus), owns a real
+    // native viewport of `viewport.width x viewport.height` from tick 0
+    // without Emulation.setDeviceMetricsOverride or permanent debugger attach,
+    // and keeps compositing/capturing even when mainWindow is hidden.
+    const win = new BrowserWindow({
+      show: false,
+      frame: false,
+      width: viewport.width,
+      height: viewport.height,
+      useContentSize: true,
+      paintWhenInitiallyHidden: true,
+      enableLargerThanScreen: true,
+      hiddenInMissionControl: true,
+      skipTaskbar: true,
+      ...(process.platform !== 'linux' ? { focusable: false } : {}),
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#1a1a1a' : '#ffffff',
+      webPreferences: this.buildWebPreferences({ tabType: options?.tabType, offscreen: true }),
+    });
+    if (process.platform === 'darwin') {
+      win.excludedFromShownWindowsMenu = true;
+    }
+
+    const wc = win.webContents;
     const state: TabViewState = {
       tabId,
       viewName,
-      view,
+      headless: true,
+      view: null,
+      headlessWindow: win,
+      webContents: wc,
       logs: [],
+      loadPromise: null,
+      loadSeq: 0,
     };
 
-    const viewWebContents = view.webContents;
+    this.wireSharedWebContentsEvents(state);
+    this.deps.registerSender?.(wc.id);
+    this.tabViewsByTabId.set(tabId, state);
 
-    viewWebContents.on('did-start-loading', () => {
+    return state;
+  }
+
+  private createClientTabViewState(tabId: string, viewName: string, options?: { tabType?: TabType }): TabViewState {
+    const mainWindow = this.deps.getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      throw new Error('Main window is unavailable');
+    }
+
+    const view = new WebContentsView({
+      webPreferences: this.buildWebPreferences({ tabType: options?.tabType, offscreen: false }),
+    });
+    view.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#1a1a1a' : '#ffffff');
+
+    const wc = view.webContents;
+    const state: TabViewState = {
+      tabId,
+      viewName,
+      headless: false,
+      view,
+      headlessWindow: null,
+      webContents: wc,
+      logs: [],
+      loadPromise: null,
+      loadSeq: 0,
+    };
+
+    wc.on('did-start-loading', () => {
       this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-start-loading' });
     });
 
-    viewWebContents.on('did-stop-loading', () => {
+    wc.on('did-stop-loading', () => {
       this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-stop-loading' });
     });
 
-    viewWebContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    wc.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
       if (!isMainFrame) {
         return;
       }
@@ -304,7 +360,7 @@ export class TabViewManager {
       });
     });
 
-    viewWebContents.on('before-input-event', (event, input) => {
+    wc.on('before-input-event', (event, input) => {
       if (input.type !== 'keyDown') return;
       const key = String(input.key || '').toLowerCase();
       if (!key || input.isAutoRepeat) return;
@@ -316,12 +372,23 @@ export class TabViewManager {
       this.deps.handleAction?.(action);
     });
 
-    viewWebContents.on('focus', () => {
-      if (this.layout.isUndoingAttachFocus(viewWebContents)) return;
-      this.deps.notePageFocused(viewWebContents);
+    wc.on('focus', () => {
+      if (this.layout.isUndoingAttachFocus(wc)) return;
+      this.deps.notePageFocused(wc);
     });
 
-    viewWebContents.on('console-message', (consoleEvent) => {
+    this.wireSharedWebContentsEvents(state);
+    this.deps.registerSender?.(wc.id);
+    this.tabViewsByTabId.set(tabId, state);
+
+    return state;
+  }
+
+  private wireSharedWebContentsEvents(state: TabViewState): void {
+    const wc = state.webContents;
+    const { tabId } = state;
+
+    wc.on('console-message', (consoleEvent) => {
       state.logs.push({
         level: WEB_CONTENTS_LOG_LEVEL_MAP[consoleEvent.level] || 'info',
         message: consoleEvent.message,
@@ -333,37 +400,84 @@ export class TabViewManager {
       }
     });
 
-    viewWebContents.once('destroyed', () => {
+    wc.once('destroyed', () => {
       this.clearHeadlessIdleTimer(tabId);
-      this.deps.unregisterSender?.(viewWebContents.id);
+      this.deps.unregisterSender?.(wc.id);
       const existing = this.tabViewsByTabId.get(tabId);
-      if (existing?.view === view) {
+      if (existing === state) {
         this.tabViewsByTabId.delete(tabId);
       }
     });
-
-    this.deps.registerSender?.(viewWebContents.id);
-    this.tabViewsByTabId.set(tabId, state);
-
-    return state;
   }
 
-  ensureTabViewState(tabId: string, viewName: string, options?: { tabType?: TabType }): TabViewState {
-    const existing = this.tabViewsByTabId.get(tabId);
-    if (existing) {
-      existing.viewName = viewName;
-      return existing;
-    }
+  /**
+   * Track an initiated navigation (`loadURL` / `reload`) from before the call
+   * starts so callers immediately invoking `capturePage` / `runPageJs` never
+   * race `wc.isLoading()` or observe an initial `about:blank` frame.
+   */
+  private trackNavigationLoad(state: TabViewState, startLoad: () => Promise<void> | void): Promise<void> {
+    const wc = state.webContents;
+    const seq = ++state.loadSeq;
 
-    return this.createTabViewState(tabId, viewName, options);
-  }
+    const loadPromise = new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        wc.removeListener('did-stop-loading', onStop);
+        wc.removeListener('did-fail-load', onFail);
+        wc.removeListener('destroyed', finish);
+        if (state.loadSeq === seq) {
+          state.loadPromise = null;
+        }
+        resolve();
+      };
 
-  private applyTabViewPlacement(state: TabViewState, bounds: Rectangle, visible: boolean): void {
-    this.layout.applyTabViewPlacement(state, bounds, visible);
-  }
+      const onStop = () => finish();
+      const onFail = (_event: Electron.Event, errorCode: number, _desc: string, _url: string, isMainFrame: boolean) => {
+        if (!isMainFrame) return;
+        // ERR_ABORTED (-3) fires when a redirect or superseded load cancels
+        // an earlier navigation; wait for the replacement navigation unless
+        // this load sequence was superseded.
+        if (errorCode === -3 && state.loadSeq === seq && wc.isLoading()) return;
+        finish();
+      };
 
-  private defaultContentBounds(): Rectangle {
-    return this.layout.defaultContentBounds();
+      const timer = setTimeout(finish, PAGE_JS_MAX_TIMEOUT_MS);
+      wc.on('did-stop-loading', onStop);
+      wc.on('did-fail-load', onFail);
+      wc.once('destroyed', finish);
+
+      try {
+        const maybePromise = startLoad();
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(
+            () => {
+              if (!wc.isDestroyed() && !wc.isLoading()) {
+                finish();
+              }
+            },
+            (error: unknown) => {
+              if (!isAbortedLoadError(error)) {
+                console.error('[tabs] loadURL failed:', error);
+                finish();
+              } else if (state.loadSeq !== seq || (!wc.isDestroyed() && !wc.isLoading())) {
+                finish();
+              }
+            },
+          );
+        }
+      } catch (error: unknown) {
+        if (!isAbortedLoadError(error)) {
+          console.error('[tabs] load start failed:', error);
+        }
+        finish();
+      }
+    });
+
+    state.loadPromise = loadPromise;
+    return loadPromise;
   }
 
   private tabById(tabId: string): TabData | undefined {
@@ -416,13 +530,13 @@ export class TabViewManager {
     const input = payload && typeof payload === 'object' ? payload as Partial<TabViewSetBoundsPayload> : {};
     const tabId = toNonEmptyString(input.tabId);
     const state = this.tabViewsByTabId.get(tabId);
-    if (!state) {
+    if (!state || state.headless) {
       return;
     }
 
     const visible = Boolean(input.visible);
     const bounds = normalizeTabViewBounds(input.bounds);
-    this.applyTabViewPlacement(state, bounds, visible);
+    this.layout.applyRendererBounds(state, bounds, visible);
   }
 
   destroyTabView(tabId: string): void {
@@ -436,38 +550,40 @@ export class TabViewManager {
 
     this.tabViewsByTabId.delete(tabId);
 
-    const mainWindow = this.deps.getMainWindow();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      try {
-        mainWindow.contentView.removeChildView(state.view);
-      } catch {
-        // Ignore if it is already detached.
+    if (state.headlessWindow) {
+      if (!state.headlessWindow.isDestroyed()) {
+        state.headlessWindow.destroy();
       }
+      return;
     }
 
-    if (!state.view.webContents.isDestroyed()) {
-      const webContentsWithDestroy = state.view.webContents as WebContents & { destroy?: () => void };
+    if (state.view) {
+      this.layout.detachClientTab(state);
+    }
+
+    if (!state.webContents.isDestroyed()) {
+      const webContentsWithDestroy = state.webContents as WebContents & { destroy?: () => void };
       if (typeof webContentsWithDestroy.destroy === 'function') {
         webContentsWithDestroy.destroy();
       } else {
-        state.view.webContents.close();
+        state.webContents.close();
       }
     }
   }
 
   destroyAllTabViews(): void {
+    const hadHeadless = Array.from(this.tabViewsByTabId.values()).some((s) => s.headless);
     const tabIds = Array.from(this.tabViewsByTabId.keys());
     for (const tabId of tabIds) {
       this.destroyTabView(tabId);
     }
     this.presenter.clear();
+    if (hadHeadless) {
+      this.deps.onHeadlessCountChanged?.();
+    }
   }
 
   // --- Debugger (Chrome DevTools Protocol) ---
-
-  private applyHeadlessViewport(state: TabViewState, viewport: PageViewport): void {
-    this.pageDebugger.applyHeadlessViewport(state, viewport);
-  }
 
   private cleanupDebuggerForTab(tabId: string): void {
     this.pageDebugger.cleanupForTab(tabId);
@@ -506,47 +622,43 @@ export class TabViewManager {
     this.pageDebugger.detach(tabId);
   }
 
-  // Brings this agent's selected tab above other agents' views on a switch.
+  // Brings this agent's selected client tab onto Layer 2 (above rendererView)
+  // and pushes this agent's tab list to the renderer.
   activateViews(): void {
     this.layout.activateViews();
     this.pushStateToRenderer();
     this.deps.syncFocus();
   }
 
-  // Inverse of activateViews. Called on the outgoing agent during a switch
-  // so its views can't leak through when the incoming agent has no selected
-  // tab on top (e.g. user just closed the last tab). Views stay attached
-  // and setVisible(true) so captureTab keeps working for non-selected tabs.
+  // Inverse of activateViews. Moves this agent's client tabs to Layer 0
+  // (behind opaque rendererView) while preserving their real viewport sizes
+  // so background sessions can keep inspecting and capturing them.
   deactivateViews(): void {
     this.layout.deactivateViews();
   }
 
-  // Directly shrink/restore every tab view in response to main-process
-  // signals (zen mode, window hidden, etc.) that the renderer's
-  // ResizeObserver/MutationObserver chain won't pick up — zen mode
-  // removes the tab area from the box tree by an ancestor display:none,
-  // which per spec doesn't fire ResizeObserver.
+  // Parks/restores client tabs in Layer 0 in response to zen mode.
   setAllTabsCollapsed(collapsed: boolean): void {
     this.layout.setAllTabsCollapsed(collapsed);
   }
 
-  reloadTabView(tabId: string): void {
+  reloadTabView(tabId: string): Promise<void> | null {
     const state = this.tabViewsByTabId.get(tabId);
-    if (!state) {
-      return;
+    if (!state || state.webContents.isDestroyed()) {
+      return null;
     }
 
-    if (!state.view.webContents.isDestroyed()) {
-      state.view.webContents.reload();
-    }
+    return this.trackNavigationLoad(state, () => {
+      state.webContents.reload();
+    });
   }
 
   toggleDevTools(tabId: string): void {
     const state = this.tabViewsByTabId.get(tabId);
-    if (!state || state.view.webContents.isDestroyed()) {
+    if (!state || state.webContents.isDestroyed()) {
       return;
     }
-    state.view.webContents.toggleDevTools();
+    state.webContents.toggleDevTools();
   }
 
   // --- Tab resolution ---
@@ -557,8 +669,12 @@ export class TabViewManager {
       throw new Error(`No open tab found for tabId "${tabId}"`);
     }
 
-    if (state.view.webContents.isDestroyed()) {
+    if (state.webContents.isDestroyed()) {
       throw new Error(`Tab "${tabId}" webContents is destroyed`);
+    }
+
+    if (state.headless) {
+      this.touchTab(tabId);
     }
 
     return state;
@@ -567,7 +683,14 @@ export class TabViewManager {
   /** Resolve the tab view state AND wait for the page to finish loading. */
   private async resolveReadyTabViewState(tabId: string): Promise<TabViewState> {
     const state = this.resolveTabViewState(tabId);
-    const wc = state.view.webContents;
+    const wc = state.webContents;
+
+    if (state.loadPromise) {
+      await state.loadPromise;
+      if (wc.isDestroyed()) {
+        throw new Error(`Tab "${tabId}" webContents was destroyed while waiting for load`);
+      }
+    }
 
     if (wc.isLoading()) {
       await new Promise<void>((resolve) => {
@@ -677,36 +800,27 @@ export class TabViewManager {
       closeAfterIdleMs,
       expiresAt,
     };
-    this.presenter.addTab(tab, { select: shouldSelect });
-
-    // Create the WebContentsView and start loading immediately instead of
-    // waiting for a renderer round-trip (which is gated by requestAnimationFrame
-    // and gets severely throttled when the window is in the background).
-    const state = this.ensureTabViewState(tabId, target, { tabType: type });
-    // Use last-known content bounds as the placeholder; full-window bounds
-    // here would fully occlude the renderer's WebContentsView, and Windows
-    // Chromium pauses RAF for occluded contents — the renderer would then
-    // never run scheduleBoundsSync to report the correct rect.
-    this.applyTabViewPlacement(
-      state,
-      shouldSelect ? this.layout.getSelectedBounds() ?? this.defaultContentBounds() : ZERO_BOUNDS,
-      shouldSelect,
-    );
 
     const src = this.buildTabSrc(type, target, tabId, request.params);
-    state.view.webContents.loadURL(src).catch((error: unknown) => {
-      if (!isAbortedLoadError(error)) {
-        console.error('[tabs] openPage loadURL failed:', error);
-      }
-    });
 
-    if (isHeadless && viewport) {
-      this.applyHeadlessViewport(state, viewport);
+    if (isHeadless) {
+      const state = this.createHeadlessWindowState(tabId, target, viewport!, { tabType: type });
+      this.presenter.addTab(tab, { select: false });
+      this.trackNavigationLoad(state, () => state.webContents.loadURL(src));
       this.scheduleHeadlessIdleClose(tabId);
+      this.deps.onHeadlessCountChanged?.();
+      return { pageId: tabId };
     }
 
+    this.presenter.addTab(tab, { select: shouldSelect });
+    const state = this.createClientTabViewState(tabId, target, { tabType: type });
+    this.layout.placeClientTab(state, shouldSelect);
+    this.trackNavigationLoad(state, () => state.webContents.loadURL(src));
+
     this.pushStateToRenderer();
-    if (shouldSelect) this.deps.syncFocus();
+    if (shouldSelect && this.layout.isShowingPages()) {
+      this.deps.syncFocus();
+    }
     return { pageId: tabId };
   }
 
@@ -717,13 +831,12 @@ export class TabViewManager {
     this.clearHeadlessIdleTimer(request.tabId);
     this.destroyTabView(request.tabId);
 
+    if (result.tab?.headless) {
+      this.deps.onHeadlessCountChanged?.();
+      return;
+    }
+
     if (result.wasSelected) {
-      // Promote the new selection to the top of z-order with full bounds.
-      // Non-selected tabs sit at 0x0 bounds after the renderer reports them
-      // not-visible, so without this the tab that was 2nd-from-top (also
-      // 0x0) stays on top and any older full-bounds tab underneath leaks
-      // through — the tab bar shows the new selection while the viewport
-      // shows a different tab's content. Mirrors selectTabHandler.
       this.promoteSelectedToFront();
     }
     this.pushStateToRenderer();
@@ -731,22 +844,15 @@ export class TabViewManager {
 
   async selectTabHandler(request: { tabId: string }): Promise<void> {
     if (!this.presenter.selectTab(request.tabId)) return;
-    // Promote the new selection to the top of the z-order immediately. The
-    // renderer's MutationObserver-driven bounds sync fires reliably when
-    // the user clicks a tab but can miss programmatic (CDP) selection —
-    // doing it here means selectTab's visual effect is deterministic.
     this.promoteSelectedToFront();
     this.pushStateToRenderer();
   }
 
-  // Promote the currently-selected tab to the top of the z-order with full
-  // bounds. Keeps the main-process view geometry in sync with the logical
-  // selection — without this, a tab switch that doesn't reach the renderer
-  // (e.g. keyboard shortcut) leaves the previously-selected tab still
-  // painting on top until the renderer's ResizeObserver catches up.
   private promoteSelectedToFront(): void {
     this.layout.promoteSelectedToFront();
-    this.deps.syncFocus();
+    if (this.layout.isShowingPages()) {
+      this.deps.syncFocus();
+    }
   }
 
   async reloadTabHandler(request: { tabId: string }): Promise<void> {
@@ -760,85 +866,57 @@ export class TabViewManager {
     if (!this.presenter.markTabFresh(request.tabId, { viewUpdatedAt })) {
       throw new Error(`Page not found: ${request.tabId}`);
     }
-    this.reloadTabView(request.tabId);
-    this.pushStateToRenderer();
-    // Wait for the page to finish loading so callers know when the reload is complete.
+    const reloadPromise = this.reloadTabView(request.tabId);
+    if (!tab.headless) {
+      this.pushStateToRenderer();
+    }
+    if (reloadPromise) {
+      await reloadPromise;
+    }
     await this.resolveReadyTabViewState(request.tabId);
   }
 
   async captureTabById(request: { tabId: string }): Promise<{ base64: string; mimeType: 'image/png' }> {
     const state = await this.resolveReadyTabViewState(request.tabId);
-    const wc = state.view.webContents;
-    const originalBounds = state.view.getBounds();
-    // capturePage needs a real compositor surface, which a view parked at 0x0
-    // does not have. Non-selected client pages sit at 0x0 whenever the
-    // renderer reports them not-visible, so give them the selected tab's size
-    // for the duration of the capture — but off-screen, at the same
-    // far-negative origin headless pages use. Placing a capture target inside
-    // the visible content area makes it flash over the UI (nothing occludes it
-    // in zen mode, where every tab is collapsed to 0x0), and sized headless
-    // pages already have a surface, so they are captured exactly where they
-    // are, at the viewport the caller asked for.
-    const isSelected = request.tabId === this.presenter.getSelectedTabId();
-    const needsRebounds = !isSelected
-      && (originalBounds.width === 0 || originalBounds.height === 0);
-    if (needsRebounds) {
-      const selectedBounds = this.layout.getSelectedBounds();
-      const captureSize = selectedBounds && selectedBounds.width > 0 && selectedBounds.height > 0
-        ? { width: selectedBounds.width, height: selectedBounds.height }
-        : { width: FALLBACK_VIEW_WIDTH, height: FALLBACK_VIEW_HEIGHT };
-      state.view.setBounds({
-        x: CAPTURE_OFFSCREEN_OFFSET,
-        y: CAPTURE_OFFSCREEN_OFFSET,
-        width: captureSize.width,
-        height: captureSize.height,
-      });
-      state.view.setVisible(true);
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
-    }
-    try {
-      // Only the on-screen tab has a compositor display surface, so capturePage
-      // is the cheap path there and Page.captureScreenshot the backstop. Every
-      // other page is off-screen: capturePage fails on it with "Current display
-      // surface not available" until something forces a surface into existence,
-      // and retrying that for the full budget just stalls the caller. CDP
-      // renders off-screen content directly, so it leads for those.
-      const attempts: Array<{ label: string; run: () => Promise<{ base64: string; mimeType: 'image/png' }> }> = isSelected
-        ? [
-          { label: 'capturePage', run: () => this.captureTabByCapturePage(wc) },
-          { label: 'Page.captureScreenshot', run: () => this.captureTabByCdp(request.tabId) },
-        ]
-        : [
-          { label: 'Page.captureScreenshot', run: () => this.captureTabByCdp(request.tabId) },
-          { label: 'capturePage', run: () => this.captureTabByCapturePage(wc) },
-        ];
+    const wc = state.webContents;
 
-      const failures: string[] = [];
-      for (const attempt of attempts) {
-        try {
-          return await attempt.run();
-        } catch (err) {
-          failures.push(`${attempt.label} failed (${errorMessage(err)})`);
-        }
-      }
-      throw new Error(failures.join('; '));
-    } finally {
-      if (needsRebounds && !wc.isDestroyed()) {
-        state.view.setBounds(originalBounds);
+    // Headless pages run in dedicated offscreen BrowserWindows and client tabs
+    // always keep real non-zero viewport bounds (on Layer 2 when shown or
+    // Layer 0 behind opaque rendererView when backgrounded). Neither needs
+    // temporary setBounds mutations, negative-coordinate hacks, or sleeps,
+    // so captures never flash, never reflow viewports, and never race with
+    // concurrent captures or tab/agent switches.
+    const attempts: Array<{ label: string; run: () => Promise<{ base64: string; mimeType: 'image/png' }> }> = [
+      { label: 'capturePage', run: () => this.captureTabByCapturePage(wc, state.headless) },
+      { label: 'Page.captureScreenshot', run: () => this.captureTabByCdp(request.tabId) },
+    ];
+
+    const failures: string[] = [];
+    for (const attempt of attempts) {
+      try {
+        return await attempt.run();
+      } catch (err) {
+        failures.push(`${attempt.label} failed (${errorMessage(err)})`);
       }
     }
+    throw new Error(failures.join('; '));
   }
 
-  private async captureTabByCapturePage(wc: WebContents): Promise<{ base64: string; mimeType: 'image/png' }> {
+  private async captureTabByCapturePage(
+    wc: WebContents,
+    isHeadlessOsr: boolean,
+  ): Promise<{ base64: string; mimeType: 'image/png' }> {
     // Transient Chromium errors from capturePage: "UnknownVizError" (Viz
     // frame sink not registered yet) and "Current display surface not
-    // available" (RWHV null). Retry on a short budget.
-    const deadline = Date.now() + 3000;
+    // available" (RWHV initializing). Retry on a short budget.
+    const deadline = Date.now() + CAPTURE_PAGE_RETRY_BUDGET_MS;
     let lastCaptureError: unknown = null;
     while (true) {
       try {
         const image = await withTimeout(
-          wc.capturePage(undefined, { stayHidden: true }),
+          isHeadlessOsr
+            ? wc.capturePage()
+            : wc.capturePage(undefined, { stayHidden: true }),
           CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS,
           'capturePage',
         );
@@ -867,14 +945,7 @@ export class TabViewManager {
 
   private async captureTabByCdp(tabId: string): Promise<{ base64: string; mimeType: 'image/png' }> {
     const result = await withTimeout(
-      this.pageDebugger.send({
-        tabId,
-        method: 'Page.captureScreenshot',
-        params: {
-          format: 'png',
-          captureBeyondViewport: false,
-        },
-      }) as Promise<{ data?: unknown }>,
+      this.pageDebugger.captureScreenshot(tabId),
       CAPTURE_CDP_TIMEOUT_MS,
       'Page.captureScreenshot',
     );
@@ -929,7 +1000,7 @@ export class TabViewManager {
     // blocked by strict CSPs such as TradingView's script-src without unsafe-eval.
     const { timeoutMs, wasDefault } = resolvePageJsTimeout(request.timeoutMs);
     const wrappedCode = buildPageExecutionCode(request.code);
-    return withPageJsTimeout(state.view.webContents.executeJavaScript(wrappedCode, true), timeoutMs, wasDefault);
+    return withPageJsTimeout(state.webContents.executeJavaScript(wrappedCode, true), timeoutMs, wasDefault);
   }
 
   async sendInputById(request: {
@@ -945,7 +1016,7 @@ export class TabViewManager {
     modifiers?: string[]
   }): Promise<void> {
     const state = await this.resolveReadyTabViewState(request.tabId);
-    const wc = state.view.webContents;
+    const wc = state.webContents;
     const input = normalizePageInput(request);
 
     if (input.type === 'click') {

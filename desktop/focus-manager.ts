@@ -8,6 +8,9 @@ interface FocusManagerDeps {
   /** True while the command palette or a confirmation dialog is up and holds
    *  the keyboard — the user is answering it, and nothing here takes it away. */
   overlayHasKeyboard: () => boolean;
+  /** Called immediately before intentionally focusing a page so any
+   *  initial-attach focus guard yields to explicit user navigation. */
+  onBeforeFocusPage?: (contents: WebContents) => void;
 }
 
 /**
@@ -82,8 +85,13 @@ export class FocusManager {
     const target = page && (this.pageOwnsKeyboard || !this.sidebarOpen)
       ? page
       : this.deps.getRendererWebContents();
-    if (target && !target.isDestroyed() && !target.isFocused()) {
-      target.focus();
+    if (target && !target.isDestroyed()) {
+      if (target === page) {
+        this.deps.onBeforeFocusPage?.(target);
+      }
+      if (!target.isFocused()) {
+        target.focus();
+      }
     }
   }
 }

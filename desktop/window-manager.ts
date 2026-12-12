@@ -2,6 +2,7 @@ import { BaseWindow, WebContentsView, dialog, nativeTheme, shell, type IpcMainIn
 import path from 'path';
 import { RendererBridge } from './renderer-bridge.js';
 import { FocusManager } from './focus-manager.js';
+import { DesktopPageStage } from './page/desktop-page-stage.js';
 import { CommandPaletteManager, COMMAND_PALETTE_CHANNEL } from './command-palette/manager.js';
 import { PreviewCursorManager } from './preview-cursor-manager.js';
 import { getConfigValue, getGlobalValue, setAgentConfig, clearAgentConfig, removeAgentConfig } from '#shared/settings/config.js';
@@ -78,16 +79,32 @@ class WindowManager {
   private readonly orchestrator: AgentOrchestrator;
   private readonly actionRegistry: ActionRegistry;
   private readonly focusManager: FocusManager;
+  private readonly pageStage: DesktopPageStage;
 
   constructor() {
+    this.pageStage = new DesktopPageStage({
+      getMainWindow: () => this.mainWindow,
+      getRendererView: () => this.rendererView,
+      getOverlayViews: () => this.collectOverlayViews(),
+      getKeyboardOverlay: () => {
+        for (const overlay of [this.confirmation, this.commandPalette]) {
+          const wc = overlay?.isVisible() ? overlay.getWebContents() : null;
+          if (wc && !wc.isDestroyed()) return wc;
+        }
+        return null;
+      },
+      syncFocus: () => this.focusManager.sync(),
+    });
+
     this.focusManager = new FocusManager({
       getMainWindow: () => this.mainWindow,
       getRendererWebContents: () => this.rendererView?.webContents ?? null,
       getOnScreenPage: () => this.orchestrator.getActiveAgentContext()?.tabViewManager.getOnScreenPage() ?? null,
       overlayHasKeyboard: () => [this.commandPalette, this.confirmation].some((overlay) => {
         const wc = overlay?.isVisible() ? overlay.getWebContents() : null;
-        return !!wc && wc.isFocused();
+        return !!wc && (wc.isFocused() || this.pageStage.isRestoringFocusTo(wc));
       }),
+      onBeforeFocusPage: (contents) => this.pageStage.allowFocusOnStage(contents),
     });
 
     this.actionRegistry = new ActionRegistry();
@@ -103,8 +120,10 @@ class WindowManager {
 
     this.factory = new AgentContextFactory({
       getMainWindow: () => this.mainWindow,
+      getPageStage: () => this.pageStage,
       getRendererWebContents: () => this.rendererView?.webContents ?? null,
       sendToRenderer: (ch, data) => this.sendToRenderer(ch, data),
+      onHeadlessCountChanged: () => this.broadcastHeadlessCountChanged(),
       focusMainRendererWindow: () => this.rendererBridge?.focusMainRendererWindow(),
       notePageFocused: (contents) => this.focusManager.notePageFocused(contents),
       syncFocus: () => this.focusManager.sync(),
@@ -118,7 +137,6 @@ class WindowManager {
       onRuntimeDbChange: (root, change) => this.orchestrator.onRuntimeDbChange(root, change),
       onRemoteSnapshotApplied: (agentId) => this.orchestrator.onRemoteSnapshotApplied(agentId),
       clientPath: this.clientPath,
-      getOverlayViews: () => this.collectOverlayViews(),
       actionRegistry: this.actionRegistry,
     });
 
@@ -165,13 +183,16 @@ class WindowManager {
 
     this.mainWindow = window;
 
-    // Renderer content lives in a dedicated WebContentsView attached to the BaseWindow.
+    // Renderer content lives in a dedicated opaque WebContentsView attached to the BaseWindow.
+    // Its solid background ensures Layer 0 background tabs stacked strictly below
+    // it can never bleed through even on initial load, empty tab state, or zen mode.
     const rendererView = new WebContentsView({
       webPreferences: {
         preload: path.join(import.meta.dirname, 'preload.cjs'),
         webSecurity: true,
       },
     });
+    rendererView.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#1e1e1e' : '#f0f0f0');
     window.contentView.addChildView(rendererView, 0);
     const syncRendererBounds = () => {
       if (window.isDestroyed()) return;
@@ -191,6 +212,7 @@ class WindowManager {
       getCacheRoot: () => this.orchestrator.getActiveCacheRoot()!,
       rendererBridge: this.rendererBridge,
       restoreFocus: () => this.focusManager.sync(),
+      isRestoringFocus: (wc) => this.pageStage.isRestoringFocusTo(wc),
       focusPage: () => this.focusManager.focusPage(),
       getTabViewManager: () => this.orchestrator.getActiveAgentContext()!.tabViewManager,
       getPageTools: () => this.orchestrator.getActiveAgentContext()!.pageTools,
@@ -242,10 +264,11 @@ class WindowManager {
     this.confirmation = new ConfirmationManager({
       getMainWindow: () => this.mainWindow!,
       restoreFocus: () => this.focusManager.sync(),
+      isRestoringFocus: (wc) => this.pageStage.isRestoringFocusTo(wc),
     });
 
     if (process.env.AGENTWFY_PREVIEW_CURSOR) {
-      this.previewCursor = new PreviewCursorManager(window);
+      this.previewCursor = new PreviewCursorManager(window, () => this.rendererView);
     }
 
     // Wire up window events
@@ -281,6 +304,7 @@ class WindowManager {
 
     window.on('closed', () => {
       this.destroyAll();
+      this.pageStage.reset();
       this.mainWindow = null;
       this.rendererView = null;
       this.rendererBridge = null;
@@ -290,6 +314,7 @@ class WindowManager {
 
     window.on('resize', () => {
       syncRendererBounds();
+      this.pageStage.reclampBackgroundViews();
       this.commandPalette?.syncBounds();
       this.confirmation?.syncBounds();
     });
@@ -326,6 +351,7 @@ class WindowManager {
     rwc.on('did-start-loading', () => {
       this.commandPalette?.destroy();
       this.confirmation?.destroy();
+      this.pageStage.clearStage();
       for (const ctx of this.orchestrator.getAllContexts()) {
         ctx.tabViewManager.destroyAllTabViews();
       }
@@ -394,6 +420,9 @@ class WindowManager {
     const source = (value === 'light' || value === 'dark') ? value : 'system';
     if (nativeTheme.themeSource !== source) {
       nativeTheme.themeSource = source;
+    }
+    if (this.rendererView && !this.rendererView.webContents.isDestroyed()) {
+      this.rendererView.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#1e1e1e' : '#f0f0f0');
     }
     if (process.platform !== 'darwin' && this.mainWindow && !this.mainWindow.isDestroyed()) {
       const dark = nativeTheme.shouldUseDarkColors;
@@ -533,6 +562,14 @@ class WindowManager {
       if (result.status !== 'fulfilled') return total;
       return total + result.value.length;
     }, 0);
+  }
+
+  private broadcastHeadlessCountChanged(): void {
+    void this.getHeadlessPageCount()
+      .then((count) => {
+        this.sendToRenderer(Channels.pages.headlessCountChanged, count);
+      })
+      .catch(() => {});
   }
 
   getContextForSender(senderId: number) { return this.orchestrator.getContextForSender(senderId); }

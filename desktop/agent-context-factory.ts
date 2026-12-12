@@ -1,5 +1,5 @@
 import { session } from 'electron';
-import type { BaseWindow, WebContentsView } from 'electron';
+import type { BaseWindow } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -8,6 +8,7 @@ import {
   getElectronExternalLauncher,
 } from './runtime/hosts-electron.js';
 import { TabViewManager } from './tab-view-manager.js';
+import type { DesktopPageStage } from './page/desktop-page-stage.js';
 import { DesktopPageHost } from './page/desktop-page-host.js';
 import { ElectronHeadlessPageHost } from './page/electron-headless-page-host.js';
 import { ShortcutManager } from './shortcuts/manager.js';
@@ -39,8 +40,10 @@ import { createRemoteAgentContext, destroyRemoteAgentContext } from './agent-con
 
 export interface AgentContextFactoryDeps {
   getMainWindow: () => BaseWindow | null;
+  getPageStage: () => DesktopPageStage;
   getRendererWebContents: () => Electron.WebContents | null;
   sendToRenderer: SendToRenderer;
+  onHeadlessCountChanged: () => void;
   focusMainRendererWindow: () => void;
   notePageFocused: (contents: Electron.WebContents) => void;
   syncFocus: () => void;
@@ -57,7 +60,6 @@ export interface AgentContextFactoryDeps {
   onRuntimeDbChange: (agentId: string, change: AgentDbChange) => void;
   onRemoteSnapshotApplied?: (agentId: string) => void;
   clientPath: string;
-  getOverlayViews?: () => ReadonlyArray<WebContentsView>;
   actionRegistry: ActionRegistry;
 }
 
@@ -161,9 +163,16 @@ export class AgentContextFactory {
     const unregisterSender = (webContentsId: number) => this.deps.unregisterTabSender(webContentsId);
 
     let agentCtxRef: LocalAgentContext | null = null;
+    const sendIfActive: SendToRenderer = (ch, data) => {
+      if (this.deps.getActiveAgentId() === agentId) {
+        this.deps.sendToRenderer(ch, data);
+      }
+    };
     const tabViewManager = new TabViewManager({
       getMainWindow: this.deps.getMainWindow,
-      sendToRenderer: this.deps.sendToRenderer,
+      getPageStage: this.deps.getPageStage,
+      sendToRenderer: sendIfActive,
+      onHeadlessCountChanged: this.deps.onHeadlessCountChanged,
       notePageFocused: this.deps.notePageFocused,
       syncFocus: this.deps.syncFocus,
       matchShortcut: (key, meta, ctrl, shift, alt) => {
@@ -176,7 +185,6 @@ export class AgentContextFactory {
       webSession,
       registerSender,
       unregisterSender,
-      getOverlayViews: this.deps.getOverlayViews,
     });
     const pageTools: PageApi = buildLocalDesktopPageTools(agentId, tabViewManager);
 
@@ -360,9 +368,16 @@ export class AgentContextFactory {
     const registerSender = (webContentsId: number) => this.deps.registerTabSender(webContentsId, ownerAgentId);
     const unregisterSender = (webContentsId: number) => this.deps.unregisterTabSender(webContentsId);
 
+    const sendIfActive: SendToRenderer = (ch, data) => {
+      if (this.deps.getActiveAgentId() === ownerAgentId) {
+        this.deps.sendToRenderer(ch, data);
+      }
+    };
     const tabViewManager = new TabViewManager({
       getMainWindow: this.deps.getMainWindow,
-      sendToRenderer: this.deps.sendToRenderer,
+      getPageStage: this.deps.getPageStage,
+      sendToRenderer: sendIfActive,
+      onHeadlessCountChanged: this.deps.onHeadlessCountChanged,
       notePageFocused: this.deps.notePageFocused,
       syncFocus: this.deps.syncFocus,
       matchShortcut: (key, meta, ctrl, shift, alt) => {
@@ -375,7 +390,6 @@ export class AgentContextFactory {
       webSession,
       registerSender,
       unregisterSender,
-      getOverlayViews: this.deps.getOverlayViews,
     });
 
     const pageTools: PageApi = buildLocalDesktopPageTools(ownerAgentId, tabViewManager);

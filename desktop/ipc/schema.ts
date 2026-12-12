@@ -64,6 +64,7 @@ export interface PushMap {
   'provider:state-changed': ProviderState
   'tabs:stateChanged': TabState
   'tabs:viewEvent': TabViewEvent
+  'pages:headlessCountChanged': number
   'db:changed': AgentDbChange
   'zenMode:changed': boolean
   'agent-sidebar:switched': SidebarSwitchedPayload
