@@ -13,6 +13,7 @@ export interface TabData {
   viewport: PageViewport | null
   viewUpdatedAt: number | null
   viewChanged: boolean
+  loading?: boolean
   pinned: boolean
   selected: boolean
   params: Record<string, string> | null
@@ -54,6 +55,7 @@ export interface TabViewState {
   /** Resolves once the latest loadURL / reload navigation settles. */
   loadPromise: Promise<void> | null
   loadSeq: number
+  loading: boolean
 }
 
 export type TabType = TabDataType

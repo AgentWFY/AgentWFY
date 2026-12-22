@@ -196,6 +196,10 @@ export class TabViewManager {
       onStateChanged: (state) => {
         this.deps.sendToRenderer(Channels.tabs.stateChanged, state);
       },
+      isTabLoading: (tabId) => {
+        const state = this.tabViewsByTabId.get(tabId);
+        return Boolean(state && !state.headless && state.loading);
+      },
     });
     this.layout = new DesktopPageLayout({
       getMainWindow: this.deps.getMainWindow,
@@ -333,6 +337,7 @@ export class TabViewManager {
       logs: [],
       loadPromise: null,
       loadSeq: 0,
+      loading: false,
     };
 
     this.wireSharedWebContentsEvents(state);
@@ -364,13 +369,16 @@ export class TabViewManager {
       logs: [],
       loadPromise: null,
       loadSeq: 0,
+      loading: false,
     };
 
     wc.on('did-start-loading', () => {
+      state.loading = true;
       this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-start-loading' });
     });
 
     wc.on('did-stop-loading', () => {
+      state.loading = false;
       this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-stop-loading' });
     });
 
@@ -379,12 +387,23 @@ export class TabViewManager {
         return;
       }
 
+      if (errorCode !== -3) {
+        state.loading = false;
+      }
+
       this.deps.sendToRenderer(Channels.tabs.viewEvent, {
         tabId,
         type: 'did-fail-load',
         errorCode,
         errorDescription,
       });
+    });
+
+    wc.on('render-process-gone', () => {
+      if (state.loading) {
+        state.loading = false;
+        this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-stop-loading' });
+      }
     });
 
     wc.on('before-input-event', (event, input) => {

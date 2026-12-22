@@ -8,6 +8,7 @@ interface CloseTabResult {
 
 interface DesktopTabPresenterDeps {
   onStateChanged: (state: TabState) => void;
+  isTabLoading?: (tabId: string) => boolean;
 }
 
 export class DesktopTabPresenter {
@@ -65,6 +66,7 @@ export class DesktopTabPresenter {
       viewport: tab.headless ? tab.viewport : null,
       viewUpdatedAt: tab.viewUpdatedAt ?? null,
       viewChanged: Boolean(tab.viewChanged),
+      loading: Boolean(this.deps.isTabLoading?.(tab.id)),
       pinned: Boolean(tab.pinned),
       selected: tab.id === this.selectedTabId,
       params: tab.params || null,

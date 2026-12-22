@@ -7,12 +7,7 @@ export class TlTabView extends HTMLElement {
   private _tabId = ''
   private _source = ''  // viewName for view, filePath for file, url for url
   private _viewChanged = false
-  private loading = false
-  private error: string | null = null
   private wrapperEl: HTMLDivElement | null = null
-  private loadingEl: HTMLDivElement | null = null
-  private errorEl: HTMLDivElement | null = null
-  private containerEl: HTMLDivElement | null = null
   private pendingBoundsAnimationFrame: number | null = null
   private pendingBoundsFallbackTimeout: number | null = null
   private wrapperResizeObserver: ResizeObserver | null = null
@@ -47,7 +42,6 @@ export class TlTabView extends HTMLElement {
   get viewChanged() { return this._viewChanged }
   set viewChanged(value: boolean) {
     this._viewChanged = value
-    this.render()
   }
 
   connectedCallback() {
@@ -60,20 +54,26 @@ export class TlTabView extends HTMLElement {
     this.style.minHeight = '0'
     this.style.minWidth = '0'
 
-    if (!this.containerEl) {
-      this.initializeUi()
+    if (!this.wrapperEl) {
+      this.wrapperEl = document.createElement('div')
+      this.wrapperEl.style.cssText = 'width:100%;height:100%;min-height:0;overflow:hidden;position:relative;'
     }
 
-    if (this.containerEl && this.containerEl.parentElement !== this) {
-      this.appendChild(this.containerEl)
+    if (this.wrapperEl.parentElement !== this) {
+      this.appendChild(this.wrapperEl)
+    }
+
+    if (!this.wrapperResizeObserver) {
+      this.wrapperResizeObserver = new ResizeObserver(() => {
+        this.scheduleBoundsSync()
+      })
+      this.wrapperResizeObserver.observe(this.wrapperEl)
     }
 
     this.attachParentVisibilityObserver()
     this.subscribeToTabViewEvents()
 
     window.addEventListener('resize', this.onWindowOrVisibilityChanged)
-
-    this.render()
 
     if (this._source) {
       this.scheduleBoundsSync()
@@ -107,38 +107,6 @@ export class TlTabView extends HTMLElement {
     }
 
     window.removeEventListener('resize', this.onWindowOrVisibilityChanged)
-  }
-
-  private initializeUi() {
-    this.containerEl = document.createElement('div')
-    this.containerEl.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;min-height:0;overflow:hidden;'
-
-    this.wrapperEl = document.createElement('div')
-    this.wrapperEl.style.cssText = 'flex:1;width:100%;min-height:0;overflow:hidden;position:relative;'
-
-    this.loadingEl = document.createElement('div')
-    this.loadingEl.style.cssText = 'display:none;align-items:center;justify-content:center;padding:12px;'
-    const spinner = document.createElement('div')
-    spinner.style.cssText = 'width:32px;height:32px;border:3px solid var(--color-border, #ccc);border-top-color:var(--color-accent, #0078d4);border-radius:50%;animation:awfy-spin 0.8s linear infinite;'
-    if (!document.getElementById('awfy-spin-keyframes')) {
-      const style = document.createElement('style')
-      style.id = 'awfy-spin-keyframes'
-      style.textContent = '@keyframes awfy-spin{to{transform:rotate(360deg)}}'
-      document.head.appendChild(style)
-    }
-    this.loadingEl.appendChild(spinner)
-
-    this.errorEl = document.createElement('div')
-    this.errorEl.style.cssText = 'display:none;padding:16px;border:2px solid red;color:red;font-family:monospace;'
-
-    this.containerEl.appendChild(this.wrapperEl)
-    this.containerEl.appendChild(this.loadingEl)
-    this.containerEl.appendChild(this.errorEl)
-
-    this.wrapperResizeObserver = new ResizeObserver(() => {
-      this.scheduleBoundsSync()
-    })
-    this.wrapperResizeObserver.observe(this.wrapperEl)
   }
 
   private attachParentVisibilityObserver() {
@@ -178,30 +146,8 @@ export class TlTabView extends HTMLElement {
         return
       }
 
-      if (detail.type === 'did-start-loading') {
-        this.loading = true
-        this.error = null
-        this.render()
-        return
-      }
-
       if (detail.type === 'did-stop-loading') {
-        this.loading = false
-        this.error = null
-        this.render()
         this.scheduleBoundsSync()
-        return
-      }
-
-      if (detail.type === 'did-fail-load') {
-        if (detail.errorCode === -3) {
-          return
-        }
-
-        this.loading = false
-        const description = detail.errorDescription ? String(detail.errorDescription) : 'Unknown external view load error'
-        this.error = `Failed to load view "${this._source}": ${description}`
-        this.render()
       }
     })
   }
@@ -287,13 +233,5 @@ export class TlTabView extends HTMLElement {
     }).catch(() => {
       // Ignore bounds updates when main view is reloading or detached.
     })
-  }
-
-  private render() {
-    if (!this.containerEl || !this.wrapperEl || !this.loadingEl || !this.errorEl) return
-
-    this.loadingEl.style.display = this.loading ? 'flex' : 'none'
-    this.errorEl.style.display = this.error ? 'block' : 'none'
-    this.errorEl.textContent = this.error || ''
   }
 }

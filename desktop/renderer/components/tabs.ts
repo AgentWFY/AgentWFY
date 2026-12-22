@@ -1,8 +1,10 @@
-import type { TabData, TabState } from '../ipc-types/index.js'
+import type { TabData, TabState, TabViewEvent } from '../ipc-types/index.js'
 import { SystemConfigKeys } from '#shared/system-config/keys.js'
 import { dispatch, listen } from '../events.js'
 
 const PIN_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>`
+const SPINNER_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.25"/><path d="M21 12a9 9 0 0 0-9-9"/></svg>`
+const LOADING_INDICATOR_DELAY_MS = 120
 
 function formatTarget(tab: TabData): string {
   const target = tab.target || ''
@@ -36,9 +38,13 @@ export class TlTabs extends HTMLElement {
   private emptyStateEl!: HTMLDivElement
   private viewMap: Map<string, HTMLElement> = new Map()
   private panelMap: Map<string, HTMLDivElement> = new Map()
+  private tabItemMap: Map<string, HTMLDivElement> = new Map()
+  private loadingTabIds: Set<string> = new Set()
+  private pendingLoadingTimers: Map<string, number> = new Map()
 
   private styleEl!: HTMLStyleElement
   private unsubscribeStateChanged: (() => void) | null = null
+  private unsubscribeViewEvent: (() => void) | null = null
   private unsubscribeSettingChanged: (() => void) | null = null
   private eventUnsubs: Array<() => void> = []
   private lastDispatchedSelectedTabId: string | null = null
@@ -80,6 +86,17 @@ export class TlTabs extends HTMLElement {
         this.applyState(state)
       })
 
+      this.unsubscribeViewEvent = ipc.tabs.onViewEvent((detail: TabViewEvent) => {
+        if (!detail || !detail.tabId) return
+        if (detail.type === 'did-start-loading') {
+          this.markTabLoading(detail.tabId)
+        } else if (detail.type === 'did-stop-loading') {
+          this.clearTabLoading(detail.tabId)
+        } else if (detail.type === 'did-fail-load' && detail.errorCode !== -3) {
+          this.clearTabLoading(detail.tabId)
+        }
+      })
+
       // Fetch initial state
       ipc.tabs.getTabState().then((state: TabState) => {
         this.applyState(state)
@@ -109,12 +126,18 @@ export class TlTabs extends HTMLElement {
       this.unsubscribeStateChanged()
       this.unsubscribeStateChanged = null
     }
+    if (this.unsubscribeViewEvent) {
+      this.unsubscribeViewEvent()
+      this.unsubscribeViewEvent = null
+    }
     if (this.unsubscribeSettingChanged) {
       this.unsubscribeSettingChanged()
       this.unsubscribeSettingChanged = null
     }
     for (const off of this.eventUnsubs) off()
     this.eventUnsubs.length = 0
+    this.clearAllLoadingState()
+    this.tabItemMap.clear()
     document.documentElement.classList.remove('tabs-show-source')
     this.showTabSource = null
   }
@@ -143,9 +166,55 @@ export class TlTabs extends HTMLElement {
     }
   }
 
+  private markTabLoading(tabId: string) {
+    if (this.loadingTabIds.has(tabId) || this.pendingLoadingTimers.has(tabId)) return
+    const timer = window.setTimeout(() => {
+      this.pendingLoadingTimers.delete(tabId)
+      if (!this.tabs.some(t => t.id === tabId)) return
+      this.loadingTabIds.add(tabId)
+      this.tabItemMap.get(tabId)?.classList.add('loading')
+    }, LOADING_INDICATOR_DELAY_MS)
+    this.pendingLoadingTimers.set(tabId, timer)
+  }
+
+  private clearTabLoading(tabId: string) {
+    const timer = this.pendingLoadingTimers.get(tabId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      this.pendingLoadingTimers.delete(tabId)
+    }
+    if (this.loadingTabIds.delete(tabId)) {
+      this.tabItemMap.get(tabId)?.classList.remove('loading')
+    }
+  }
+
+  private clearAllLoadingState() {
+    for (const timer of this.pendingLoadingTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.pendingLoadingTimers.clear()
+    this.loadingTabIds.clear()
+  }
+
   private applyState(state: TabState) {
     this.tabs = state.tabs
     this.selectedTabId = state.selectedTabId
+
+    const nextTabIds = new Set(state.tabs.map(t => t.id))
+    for (const id of [...this.pendingLoadingTimers.keys()]) {
+      if (!nextTabIds.has(id)) this.clearTabLoading(id)
+    }
+    for (const id of [...this.loadingTabIds]) {
+      if (!nextTabIds.has(id)) this.clearTabLoading(id)
+    }
+    for (const tab of state.tabs) {
+      if (tab.loading) {
+        this.markTabLoading(tab.id)
+      } else {
+        this.clearTabLoading(tab.id)
+      }
+    }
+
     this.render()
     if (this.selectedTabId !== this.lastDispatchedSelectedTabId) {
       this.lastDispatchedSelectedTabId = this.selectedTabId
@@ -169,6 +238,12 @@ export class TlTabs extends HTMLElement {
       pin.className = 'tab-pin-icon'
       pin.innerHTML = PIN_ICON_SVG
       tabItem.appendChild(pin)
+
+      const spinner = document.createElement('span')
+      spinner.className = 'tab-pin-spinner'
+      spinner.setAttribute('aria-hidden', 'true')
+      spinner.innerHTML = SPINNER_SVG
+      tabItem.appendChild(spinner)
       return
     }
 
@@ -186,6 +261,12 @@ export class TlTabs extends HTMLElement {
     const dot = document.createElement('span')
     dot.className = 'tab-status-dot'
     status.appendChild(dot)
+
+    const spinner = document.createElement('span')
+    spinner.className = 'tab-status-spinner'
+    spinner.setAttribute('aria-hidden', 'true')
+    spinner.innerHTML = SPINNER_SVG
+    status.appendChild(spinner)
 
     const close = document.createElement('span')
     close.className = 'tab-close'
@@ -216,6 +297,7 @@ export class TlTabs extends HTMLElement {
 
     const oldTabItems = this.tabBarEl.querySelectorAll('.tab-item, .pinned-separator')
     oldTabItems.forEach(el => el.remove())
+    this.tabItemMap.clear()
 
     if (hasVisibleTabs) {
       const tabBar = this.tabBarEl
@@ -226,6 +308,7 @@ export class TlTabs extends HTMLElement {
         if (tab.id === this.selectedTabId) tabItem.classList.add('active')
         if (tab.pinned) tabItem.classList.add('pinned')
         if (tab.viewChanged) tabItem.classList.add('changed')
+        if (this.loadingTabIds.has(tab.id)) tabItem.classList.add('loading')
         tabItem.draggable = true
 
         // Drag handlers — use index within all tabs for reorder
@@ -305,6 +388,7 @@ export class TlTabs extends HTMLElement {
         })
 
         this.buildTabItemBody(tabItem, tab)
+        this.tabItemMap.set(tab.id, tabItem)
 
         tabBar.appendChild(tabItem)
       })
@@ -476,7 +560,7 @@ export class TlTabs extends HTMLElement {
         text-overflow: ellipsis;
       }
 
-      /* Status slot — close × OR changed dot, mutually exclusive */
+      /* Status slot — close ×, loading spinner, OR changed dot, mutually exclusive */
       .tab-status {
         position: relative;
         flex: 0 0 14px;
@@ -495,7 +579,31 @@ export class TlTabs extends HTMLElement {
         border-radius: 50%;
         background: var(--color-accent);
         opacity: 0;
+        pointer-events: none;
         transition: opacity var(--transition-fast);
+      }
+      .tab-status-spinner {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color: var(--color-accent);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity var(--transition-fast);
+      }
+      .tab-status-spinner svg,
+      .tab-pin-spinner svg {
+        display: block;
+        animation: tab-spinner-spin 0.8s linear infinite;
+        animation-play-state: paused;
+      }
+      .tab-item.loading .tab-status-spinner svg,
+      .tab-item.loading .tab-pin-spinner svg {
+        animation-play-state: running;
+      }
+      @keyframes tab-spinner-spin {
+        to { transform: rotate(360deg); }
       }
       .tab-close {
         position: relative;
@@ -517,11 +625,13 @@ export class TlTabs extends HTMLElement {
         opacity: 1;
       }
 
-      /* Status priority: hover > changed > active-without-changes > nothing */
-      .tab-item.changed:not(:hover) .tab-status-dot { opacity: 1; }
-      .tab-item.active:not(.changed):not(:hover) .tab-close { opacity: 0.8; }
+      /* Status priority: hover > loading > changed > active-without-changes > nothing */
+      .tab-item.loading:not(:hover) .tab-status-spinner { opacity: 1; }
+      .tab-item.changed:not(.loading):not(:hover) .tab-status-dot { opacity: 1; }
+      .tab-item.active:not(.loading):not(.changed):not(:hover) .tab-close { opacity: 0.8; }
       .tab-item:hover .tab-close { opacity: 0.8; }
-      .tab-item:hover .tab-status-dot { opacity: 0; }
+      .tab-item:hover .tab-status-dot,
+      .tab-item:hover .tab-status-spinner { opacity: 0; }
 
       /* Pinned tabs hide the status slot; the changed indicator is a corner badge */
       .tab-item.pinned .tab-status,
@@ -547,6 +657,17 @@ export class TlTabs extends HTMLElement {
         justify-content: center;
         opacity: 0.5;
       }
+      .tab-pin-spinner {
+        display: none;
+        flex-shrink: 0;
+        width: 14px;
+        height: 14px;
+        align-items: center;
+        justify-content: center;
+        color: var(--color-accent);
+      }
+      .tab-item.pinned.loading .tab-pin-icon { display: none; }
+      .tab-item.pinned.loading .tab-pin-spinner { display: flex; }
       .tab-item.active .tab-pin-icon { opacity: 0.85; }
       .tab-item:hover .tab-pin-icon { opacity: 0.7; }
 
