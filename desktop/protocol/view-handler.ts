@@ -3,6 +3,19 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 import { isInsideDir } from '#shared/security/path-policy.js';
 import { buildViewDocument, parseAgentPath, isViewDocumentUrl } from '#shared/protocol/view-document.js';
+import {
+  buildAudioFileViewHtml,
+  buildBinaryFileViewHtml,
+  buildCsvFileViewHtml,
+  buildImageFileViewHtml,
+  buildJsonFileViewHtml,
+  buildMarkdownFileViewHtml,
+  buildTextFileViewHtml,
+  buildVideoFileViewHtml,
+  classifyFileViewKind,
+  isBinaryContent,
+  looksLikeHtmlDocument,
+} from '#shared/protocol/file-view-document.js';
 import { getViewContent } from '#shared/db/views.js';
 import { getModuleContent, getModuleContentType } from '#shared/db/modules.js';
 import type { FileSource } from './file-source.js';
@@ -57,6 +70,76 @@ function notFound(message: string): Response {
   });
 }
 
+async function serveFileViewDocument(
+  request: Request,
+  relPath: string,
+  fileSource: FileSource,
+): Promise<Response> {
+  const kind = classifyFileViewKind(relPath);
+
+  if (kind === 'pdf') {
+    try {
+      const info = await fileSource.stat(relPath);
+      if (!info.exists) {
+        return toHtmlResponse(404, `<pre>File not found: ${escapeHtml(relPath)}</pre>`);
+      }
+      return await fileSource.serve(request, relPath);
+    } catch (error: unknown) {
+      console.error('[agent-view] failed to serve PDF file view', error);
+      return toHtmlResponse(404, `<pre>File not found: ${escapeHtml(relPath)}</pre>`);
+    }
+  }
+
+  if (kind === 'image' || kind === 'svg' || kind === 'video' || kind === 'audio' || kind === 'binary') {
+    try {
+      const info = await fileSource.stat(relPath);
+      if (!info.exists) {
+        return toHtmlResponse(404, `<pre>File not found: ${escapeHtml(relPath)}</pre>`);
+      }
+      let html: string;
+      if (kind === 'image' || kind === 'svg') {
+        html = buildImageFileViewHtml(relPath, { isSvg: kind === 'svg', size: info.size });
+      } else if (kind === 'video') {
+        html = buildVideoFileViewHtml(relPath, { size: info.size });
+      } else if (kind === 'audio') {
+        html = buildAudioFileViewHtml(relPath, { size: info.size });
+      } else {
+        html = buildBinaryFileViewHtml(relPath, { size: info.size });
+      }
+      return toHtmlResponse(200, buildViewDocument(html));
+    } catch (error: unknown) {
+      console.error('[agent-view] failed to stat file view', error);
+      return toHtmlResponse(404, `<pre>File not found: ${escapeHtml(relPath)}</pre>`);
+    }
+  }
+
+  try {
+    const content = await fileSource.readText(relPath);
+    if (kind === 'html') {
+      return toHtmlResponse(200, buildViewDocument(content));
+    }
+    if (isBinaryContent(content)) {
+      return toHtmlResponse(200, buildViewDocument(buildBinaryFileViewHtml(relPath)));
+    }
+    if (kind === 'markdown') {
+      return toHtmlResponse(200, buildViewDocument(buildMarkdownFileViewHtml(relPath, content)));
+    }
+    if (kind === 'csv') {
+      return toHtmlResponse(200, buildViewDocument(buildCsvFileViewHtml(relPath, content)));
+    }
+    if (kind === 'json') {
+      return toHtmlResponse(200, buildViewDocument(buildJsonFileViewHtml(relPath, content)));
+    }
+    if (looksLikeHtmlDocument(content)) {
+      return toHtmlResponse(200, buildViewDocument(content));
+    }
+    return toHtmlResponse(200, buildViewDocument(buildTextFileViewHtml(relPath, content)));
+  } catch (error: unknown) {
+    console.error('[agent-view] failed to read file view', error);
+    return toHtmlResponse(404, `<pre>File not found: ${escapeHtml(relPath)}</pre>`);
+  }
+}
+
 export interface ViewProtocolHandlerOptions {
   cacheRoot: string;
   clientPath: string;
@@ -104,13 +187,7 @@ export function createViewProtocolHandler(options: ViewProtocolHandlerOptions): 
 
     if (info?.kind === 'view' && isViewDocumentUrl(url)) {
       if (url.searchParams.get('source') === 'file') {
-        try {
-          const content = await fileSource.readText(info.target);
-          return toHtmlResponse(200, buildViewDocument(content));
-        } catch (error: unknown) {
-          console.error('[agent-view] failed to read file view', error);
-          return toHtmlResponse(404, `<pre>File not found: ${escapeHtml(info.target)}</pre>`);
-        }
+        return serveFileViewDocument(request, info.target, fileSource);
       }
 
       let record;

@@ -2,6 +2,7 @@ import { BaseWindow, BrowserWindow, Menu, nativeTheme, WebContents, WebContentsV
 import crypto from 'crypto';
 import path from 'path';
 import { getViewByName } from '#shared/db/views.js';
+import { encodeAgentFilePath } from '#shared/protocol/view-document.js';
 import { agentHostname } from './protocol/agent-hostname.js';
 import { Channels } from './ipc/channels.cjs';
 import type { SendToRenderer } from './ipc/schema.js';
@@ -283,6 +284,7 @@ export class TabViewManager {
       preload: path.join(import.meta.dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      plugins: true,
       webSecurity: isUrlTab,
       backgroundThrottling: false,
       ...(options?.offscreen ? { offscreen: true } : {}),
@@ -660,7 +662,7 @@ export class TabViewManager {
     const host = agentHostname(this.deps.agentId);
     let url: string;
     if (type === 'file') {
-      url = `https://${host}/view/${encodeURIComponent(target)}?source=file&rev=${rev}&pageId=${encodedPageId}`;
+      url = `https://${host}/view/${encodeAgentFilePath(target)}?source=file&rev=${rev}&pageId=${encodedPageId}`;
     } else {
       url = `https://${host}/view/${encodeURIComponent(target)}?rev=${rev}&pageId=${encodedPageId}`;
     }
@@ -956,11 +958,16 @@ export class TabViewManager {
     const closeAfterIdleMs = isHeadless ? resolvePageCloseAfterIdleMs(request.closeAfterIdleMs) : null;
     const expiresAt = typeof closeAfterIdleMs === 'number' ? now + closeAfterIdleMs : null;
     const viewUpdatedAt = type === 'view' ? await this.resolveViewUpdatedAt(target) : null;
+    const defaultTitle = type === 'url'
+      ? 'Web Page'
+      : type === 'file'
+        ? (path.posix.basename(target.replace(/\\/g, '/')) || 'File View')
+        : 'Agent View';
     const tab: TabData = {
       id: tabId,
       tabId,
       type,
-      title: request.title || (type === 'url' ? 'Web Page' : type === 'file' ? 'File View' : 'Agent View'),
+      title: request.title || defaultTitle,
       target,
       viewUpdatedAt,
       viewChanged: false,

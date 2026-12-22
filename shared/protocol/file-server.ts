@@ -1,6 +1,6 @@
 import { createReadStream } from 'fs';
 import { stat } from 'fs/promises';
-import { mimeFromPath } from '../runtime/mime.js';
+import { httpContentTypeFromPath } from '../runtime/mime.js';
 
 const nodeStreamToWeb = (nodeStream: import('fs').ReadStream) => {
   nodeStream.pause();
@@ -42,7 +42,7 @@ export const serveFile = async (request: Request, absolutePath: string) => {
     const rangeHeader = request.headers.get('Range');
 
     const headers = new Headers([
-      ['Content-Type', mimeFromPath(absolutePath)],
+      ['Content-Type', httpContentTypeFromPath(absolutePath)],
       ['Accept-Ranges', 'bytes'],
       ['X-Content-Type-Options', 'nosniff'],
     ]);

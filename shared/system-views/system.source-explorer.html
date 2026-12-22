@@ -1372,7 +1372,15 @@ if (mobileQuery.addEventListener) mobileQuery.addEventListener('change', onMobil
 else mobileQuery.addListener(onMobileQueryChange);
 if (isMobileLayout()) setSidebarOpen(true);
 
-loadAll();
+loadAll().then(() => {
+  const params = new URLSearchParams(window.location.search);
+  const initTab = params.get('tab');
+  const initName = params.get('name');
+  if (initTab && MODE_CONFIG[initTab]) {
+    setMode(initTab);
+    if (initName) selectItem(initTab, initName);
+  }
+});
 </script>
 </body>
 </html>

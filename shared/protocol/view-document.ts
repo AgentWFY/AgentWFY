@@ -24,11 +24,30 @@ export interface AgentPathInfo {
   target: string;
 }
 
+// Encode a relative file path for use in `/view/<path>` or `/file/<path>`
+// URLs while preserving `/` directory separators so relative references inside
+// HTML or Markdown files (e.g. `./styles.css`, `images/pic.png`) resolve
+// against the file's parent folder.
+export function encodeAgentFilePath(relPath: string): string {
+  return relPath
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/|\/)+/, '')
+    .split('/')
+    .filter((segment) => segment.length > 0)
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
 // Parse an agent-view URL path (or a chat-link href) into kind + target.
 // Accepts both `/view/foo` and `view/foo`; the leading slash is optional so
 // agents can emit either form in markdown.
 export function parseAgentPath(pathname: string): AgentPathInfo | null {
-  const decoded = decodeURIComponent(pathname || '').trim();
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname || '').trim();
+  } catch {
+    return null;
+  }
   if (!decoded) return null;
   const stripped = decoded.replace(/^\/+/, '');
   const match = stripped.match(/^(view|file|module|asset)\/(.+)$/);

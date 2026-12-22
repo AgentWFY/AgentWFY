@@ -1,10 +1,23 @@
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { getModuleContent, getModuleContentType } from '#shared/db/modules.js'
 import { getViewContent } from '#shared/db/views.js'
 import { buildViewDocument } from '#shared/protocol/view-document.js'
+import {
+  buildAudioFileViewHtml,
+  buildBinaryFileViewHtml,
+  buildCsvFileViewHtml,
+  buildImageFileViewHtml,
+  buildJsonFileViewHtml,
+  buildMarkdownFileViewHtml,
+  buildTextFileViewHtml,
+  buildVideoFileViewHtml,
+  classifyFileViewKind,
+  isBinaryContent,
+  looksLikeHtmlDocument,
+} from '#shared/protocol/file-view-document.js'
 import { serveFile } from '#shared/protocol/file-server.js'
 import type { FunctionRegistry } from '#shared/runtime/function_registry.js'
 import { assertPathAllowed } from '#shared/security/path-policy.js'
@@ -203,7 +216,7 @@ export class HeadlessViewRuntime {
         await this.serveViewDocument(res, route.target, page, headOnly)
         return
       case 'file-view':
-        await this.serveFileViewDocument(res, route.target, page, headOnly)
+        await this.serveFileViewDocument(req, res, url, route.target, page, headOnly)
         return
       case 'module':
         await this.serveModule(res, route.target, headOnly)
@@ -256,20 +269,84 @@ export class HeadlessViewRuntime {
   }
 
   private async serveFileViewDocument(
+    req: IncomingMessage,
     res: ServerResponse,
+    url: URL,
     filePath: string,
     page: RegisteredPage,
     headOnly: boolean,
   ): Promise<void> {
+    let absolutePath: string
+    let fileStat
+    try {
+      absolutePath = await assertPathAllowed(this.runtimeRoot, filePath, { allowMissing: false })
+      fileStat = await stat(absolutePath)
+    } catch {
+      sendHtml(res, 404, `<pre>File not found: ${escapeHtml(filePath)}</pre>`, headOnly)
+      return
+    }
+
+    const kind = classifyFileViewKind(filePath)
+    if (kind === 'pdf') {
+      const response = await serveFile(toWebRequest(req, url), absolutePath)
+      await writeWebResponse(res, response, headOnly)
+      return
+    }
+
+    if (kind === 'image' || kind === 'svg') {
+      const html = buildImageFileViewHtml(filePath, { isSvg: kind === 'svg', size: fileStat.size })
+      sendHtml(res, 200, this.buildDaemonViewDocument(html, page), headOnly)
+      return
+    }
+    if (kind === 'video') {
+      const html = buildVideoFileViewHtml(filePath, { size: fileStat.size })
+      sendHtml(res, 200, this.buildDaemonViewDocument(html, page), headOnly)
+      return
+    }
+    if (kind === 'audio') {
+      const html = buildAudioFileViewHtml(filePath, { size: fileStat.size })
+      sendHtml(res, 200, this.buildDaemonViewDocument(html, page), headOnly)
+      return
+    }
+    if (kind === 'binary') {
+      const html = buildBinaryFileViewHtml(filePath, { size: fileStat.size })
+      sendHtml(res, 200, this.buildDaemonViewDocument(html, page), headOnly)
+      return
+    }
+
     let content: string
     try {
-      const absolutePath = await assertPathAllowed(this.runtimeRoot, filePath, { allowMissing: false })
       content = await readFile(absolutePath, 'utf-8')
     } catch {
       sendHtml(res, 404, `<pre>File not found: ${escapeHtml(filePath)}</pre>`, headOnly)
       return
     }
-    sendHtml(res, 200, this.buildDaemonViewDocument(content, page), headOnly)
+
+    if (kind === 'html') {
+      sendHtml(res, 200, this.buildDaemonViewDocument(content, page), headOnly)
+      return
+    }
+    if (isBinaryContent(content)) {
+      sendHtml(res, 200, this.buildDaemonViewDocument(buildBinaryFileViewHtml(filePath, { size: fileStat.size }), page), headOnly)
+      return
+    }
+    if (kind === 'markdown') {
+      sendHtml(res, 200, this.buildDaemonViewDocument(buildMarkdownFileViewHtml(filePath, content), page), headOnly)
+      return
+    }
+    if (kind === 'csv') {
+      sendHtml(res, 200, this.buildDaemonViewDocument(buildCsvFileViewHtml(filePath, content), page), headOnly)
+      return
+    }
+    if (kind === 'json') {
+      sendHtml(res, 200, this.buildDaemonViewDocument(buildJsonFileViewHtml(filePath, content), page), headOnly)
+      return
+    }
+    if (looksLikeHtmlDocument(content)) {
+      sendHtml(res, 200, this.buildDaemonViewDocument(content, page), headOnly)
+      return
+    }
+    sendHtml(res, 200, this.buildDaemonViewDocument(buildTextFileViewHtml(filePath, content), page), headOnly)
   }
 
   private async serveModule(res: ServerResponse, moduleName: string, headOnly: boolean): Promise<void> {

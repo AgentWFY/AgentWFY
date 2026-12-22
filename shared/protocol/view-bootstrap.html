@@ -102,6 +102,22 @@
 </style>
 <script>
   (() => {
+    // Allow same-origin agent-view iframes (e.g. Finder's live preview pane)
+    // to inherit the host view's agentwfy bridge when Electron's preload only
+    // ran on the top-level frame. Cross-origin frames are blocked by SOP.
+    if (!window.agentwfy && window.parent && window.parent !== window) {
+      try {
+        if (window.parent.agentwfy) {
+          Object.defineProperty(window, 'agentwfy', {
+            value: window.parent.agentwfy,
+            configurable: false,
+            enumerable: true,
+            writable: false,
+          });
+        }
+      } catch {}
+    }
+
     const root = document.documentElement;
     root.dataset.agentviewReady = '0';
 

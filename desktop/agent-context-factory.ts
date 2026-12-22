@@ -1,5 +1,6 @@
 import { session } from 'electron';
 import type { BaseWindow } from 'electron';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -316,8 +317,12 @@ export class AgentContextFactory {
     // Views and URL tabs live in separate partitions so only views pay for the
     // scheme-wide `https` protocol handler. URL tabs keep native Chromium
     // networking (cookies, redirects, Origin/Referer, Sec-Fetch-*, SameSite).
+    // viewSession uses a `persist:` partition (with a filesystem-safe hash)
+    // because Chromium's built-in PDF viewer extension is blocked in
+    // off-the-record (in-memory) partitions in Electron.
+    const viewPartitionHash = crypto.createHash('sha256').update(agentId).digest('hex').slice(0, 16);
     sessions = {
-      viewSession: session.fromPartition(`agent-views:${agentId}`),
+      viewSession: session.fromPartition(`persist:agent-views-${viewPartitionHash}`),
       webSession: session.fromPartition(`agent:${agentId}`),
     };
     this.agentSessions.set(agentId, sessions);

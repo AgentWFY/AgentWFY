@@ -11,7 +11,8 @@
 import { readFile } from 'fs/promises'
 import { assertPathAllowed } from '#shared/security/path-policy.js'
 import { serveFile } from '#shared/protocol/file-server.js'
-import type { AgentBackend } from '#shared/backend/interface.js'
+import { statAgentFile } from '#shared/backend/files.js'
+import type { AgentBackend, FilesStatResult } from '#shared/backend/interface.js'
 import { signFileUrl } from '#shared/backend/signed-urls.js'
 
 export interface FileSource {
@@ -19,6 +20,8 @@ export interface FileSource {
   serve(request: Request, relPath: string): Promise<Response>
   /** Read the file as UTF-8 text (for /view/...?source=file). */
   readText(relPath: string): Promise<string>
+  /** Stat the file to check existence and size without reading its bytes. */
+  stat(relPath: string): Promise<FilesStatResult>
 }
 
 export class LocalFileSource implements FileSource {
@@ -32,6 +35,10 @@ export class LocalFileSource implements FileSource {
   async readText(relPath: string): Promise<string> {
     const absolutePath = await assertPathAllowed(this.cacheRoot, relPath, { allowMissing: false })
     return readFile(absolutePath, 'utf-8')
+  }
+
+  async stat(relPath: string): Promise<FilesStatResult> {
+    return statAgentFile(this.cacheRoot, relPath)
   }
 }
 
@@ -88,5 +95,9 @@ export class RemoteFileSource implements FileSource {
     let off = 0
     for (const c of chunks) { merged.set(c, off); off += c.byteLength }
     return new TextDecoder('utf-8').decode(merged)
+  }
+
+  async stat(relPath: string): Promise<FilesStatResult> {
+    return this.backend.files.stat({ path: relPath })
   }
 }

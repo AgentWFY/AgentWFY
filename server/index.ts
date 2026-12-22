@@ -33,7 +33,7 @@ import { acceptWebSocket, isWebSocketUpgrade, type WsConnection } from './ws.js'
 import { ConnectedClientBridge } from './client-bridge.js'
 import { writeAgentDbSnapshotFile } from '#shared/db/agent-db.js'
 import { assertPathAllowed } from '#shared/security/path-policy.js'
-import { mimeFromPath } from '#shared/runtime/mime.js'
+import { httpContentTypeFromPath } from '#shared/runtime/mime.js'
 import {
   DEFAULT_SIGNED_URL_TTL_MS,
   SIGNED_URL_PATH_PREFIX,
@@ -293,7 +293,7 @@ async function serveAgentFile(
     ? defaultMaxAgeSec
     : Math.max(0, exp - Math.floor(Date.now() / 1000))
 
-  res.setHeader('content-type', mimeFromPath(absolutePath))
+  res.setHeader('content-type', httpContentTypeFromPath(absolutePath))
   res.setHeader('accept-ranges', 'bytes')
   res.setHeader('cache-control', `private, max-age=${maxAgeSec}`)
   res.setHeader('etag', etag)
