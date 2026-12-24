@@ -9,6 +9,7 @@ interface CloseTabResult {
 interface DesktopTabPresenterDeps {
   onStateChanged: (state: TabState) => void;
   isTabLoading?: (tabId: string) => boolean;
+  getTabNavState?: (tabId: string) => { canGoBack: boolean; canGoForward: boolean; zoomPercent: number } | null;
 }
 
 export class DesktopTabPresenter {
@@ -45,8 +46,23 @@ export class DesktopTabPresenter {
     this.selectedTabId = null;
   }
 
-  addTab(tab: TabData, options: { select: boolean; push?: boolean }): void {
-    this.tabs = [...this.tabs, tab];
+  addTab(tab: TabData, options: { select: boolean; push?: boolean; insertAfterTabId?: string }): void {
+    if (options.insertAfterTabId && !tab.headless && !tab.pinned) {
+      const anchorIdx = this.tabs.findIndex(t => t.id === options.insertAfterTabId);
+      if (anchorIdx >= 0) {
+        const pinnedEnd = this.tabs.filter(t => t.pinned && !t.headless).length;
+        const insertIdx = Math.max(anchorIdx + 1, pinnedEnd);
+        this.tabs = [
+          ...this.tabs.slice(0, insertIdx),
+          tab,
+          ...this.tabs.slice(insertIdx),
+        ];
+      } else {
+        this.tabs = [...this.tabs, tab];
+      }
+    } else {
+      this.tabs = [...this.tabs, tab];
+    }
     if (options.select) {
       this.selectedTabId = tab.id;
     }
@@ -55,26 +71,61 @@ export class DesktopTabPresenter {
     }
   }
 
+  updateTab(
+    tabId: string,
+    patch: Partial<Pick<TabData, 'title' | 'target' | 'loadError'>>,
+  ): boolean {
+    const tab = this.tabs.find(t => t.id === tabId);
+    if (!tab) return false;
+    let changed = false;
+    if (patch.title !== undefined && patch.title !== tab.title) {
+      tab.title = patch.title;
+      changed = true;
+    }
+    if (patch.target !== undefined && patch.target !== tab.target) {
+      tab.target = patch.target;
+      changed = true;
+    }
+    if (patch.loadError !== undefined) {
+      const prev = tab.loadError ?? null;
+      const next = patch.loadError ?? null;
+      if (prev?.code !== next?.code || prev?.description !== next?.description) {
+        tab.loadError = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   listTabsForRuntime(): TabData[] {
-    return this.tabs.map((tab) => ({
-      id: tab.id,
-      tabId: tab.id,
-      title: tab.title || '',
-      type: tab.type || 'view',
-      target: tab.target ?? null,
-      headless: Boolean(tab.headless),
-      viewport: tab.headless ? tab.viewport : null,
-      viewUpdatedAt: tab.viewUpdatedAt ?? null,
-      viewChanged: Boolean(tab.viewChanged),
-      loading: Boolean(this.deps.isTabLoading?.(tab.id)),
-      pinned: Boolean(tab.pinned),
-      selected: tab.id === this.selectedTabId,
-      params: tab.params || null,
-      openedAt: tab.openedAt,
-      lastUsedAt: tab.lastUsedAt,
-      closeAfterIdleMs: tab.closeAfterIdleMs ?? null,
-      expiresAt: tab.expiresAt ?? null,
-    }));
+    return this.tabs.map((tab) => {
+      const nav = tab.type === 'url' && !tab.headless ? this.deps.getTabNavState?.(tab.id) : null;
+      return {
+        id: tab.id,
+        tabId: tab.id,
+        title: tab.title || '',
+        type: tab.type || 'view',
+        target: tab.target ?? null,
+        headless: Boolean(tab.headless),
+        viewport: tab.headless ? tab.viewport : null,
+        viewUpdatedAt: tab.viewUpdatedAt ?? null,
+        viewChanged: Boolean(tab.viewChanged),
+        loading: Boolean(this.deps.isTabLoading?.(tab.id)),
+        ...(nav ? {
+          canGoBack: nav.canGoBack,
+          canGoForward: nav.canGoForward,
+          zoomPercent: nav.zoomPercent,
+        } : {}),
+        ...(tab.loadError ? { loadError: tab.loadError } : {}),
+        pinned: Boolean(tab.pinned),
+        selected: tab.id === this.selectedTabId,
+        params: tab.params || null,
+        openedAt: tab.openedAt,
+        lastUsedAt: tab.lastUsedAt,
+        closeAfterIdleMs: tab.closeAfterIdleMs ?? null,
+        expiresAt: tab.expiresAt ?? null,
+      };
+    });
   }
 
   currentTabForRuntime(): TabData | null {

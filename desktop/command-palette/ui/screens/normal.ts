@@ -7,7 +7,9 @@ import { TasksScreen } from './tasks.js'
 import { AgentsScreen } from './agents.js'
 import { SessionsScreen } from './sessions.js'
 import { TabsScreen } from './tabs.js'
+import { OpenTabScreen } from './open-tab.js'
 import { AddAgentScreen } from './add-agent.js'
+import { displayHostForTitle, normalizeUserUrl } from '../../../../shared/page/url-utils.js'
 
 export class NormalScreen implements PaletteScreen {
   readonly id = 'normal'
@@ -41,6 +43,30 @@ export class NormalScreen implements PaletteScreen {
     }
   }
 
+  filterItems(items: CommandPaletteItem[], rawQuery: string): CommandPaletteItem[] {
+    const query = rawQuery.trim()
+    if (!query) return items
+
+    const normalizedUrl = normalizeUserUrl(query)
+    if (normalizedUrl) {
+      const host = displayHostForTitle(normalizedUrl)
+      return [{
+        id: `open-url:${normalizedUrl}`,
+        title: `Open ${host}`,
+        subtitle: normalizedUrl,
+        group: 'URL',
+        typeLabel: 'url',
+        action: { type: 'open-url', url: normalizedUrl, title: host },
+      }]
+    }
+
+    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean)
+    return items.filter((item) => {
+      const haystack = `${item.title || ''} ${item.subtitle || ''} ${item.group || ''}`.toLowerCase()
+      return tokens.every((token) => haystack.includes(token))
+    })
+  }
+
   async onEnter(ctx: { selectedItem: CommandPaletteItem | null; searchValue: string; selectedIndex: number }): Promise<ScreenResult> {
     const item = ctx.selectedItem
     if (!item) return { type: 'none' }
@@ -67,6 +93,10 @@ export class NormalScreen implements PaletteScreen {
 
     if (item.action.type === 'enter-tabs') {
       return { type: 'push', screen: new TabsScreen(this.bridge) }
+    }
+
+    if (item.action.type === 'enter-open-tab') {
+      return { type: 'push', screen: new OpenTabScreen(this.bridge, { root: false }) }
     }
 
     if (item.action.type === 'enter-add-agent') {

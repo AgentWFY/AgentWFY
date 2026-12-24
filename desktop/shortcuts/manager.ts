@@ -109,7 +109,11 @@ export class ShortcutManager {
 
   match(key: string, meta: boolean, ctrl: boolean, shift: boolean, alt: boolean): string | null {
     const combo = serializeCombo(meta, ctrl, shift, alt, key);
-    return this.keyMap.get(combo) ?? null;
+    const id = this.keyMap.get(combo) ?? null;
+    if (!id) return null;
+    const def = this.registry.resolve(this.agentId, id);
+    if (def?.canRun && !def.canRun()) return null;
+    return id;
   }
 
   getDisplayShortcut(actionId: string): string | null {

@@ -36,6 +36,7 @@ const COMMAND_PALETTE_CHANNEL = {
   LIST_AGENTS: 'app:command-palette:list-agents',
   LIST_SESSIONS: 'app:command-palette:list-sessions',
   LIST_TABS: 'app:command-palette:list-tabs',
+  LIST_OPEN_TAB_ITEMS: 'app:command-palette:list-open-tab-items',
   RESIZE: 'app:command-palette:resize',
   LIST_PICK_ITEMS: 'app:command-palette:list-pick-items',
   RESOLVE_PICK: 'app:command-palette:resolve-pick',
@@ -92,6 +93,9 @@ contextBridge.exposeInMainWorld('commandPaletteBridge', {
   },
   listTabs(): Promise<CommandPaletteItem[]> {
     return ipcRenderer.invoke(COMMAND_PALETTE_CHANNEL.LIST_TABS);
+  },
+  listOpenTabItems(): Promise<CommandPaletteItem[]> {
+    return ipcRenderer.invoke(COMMAND_PALETTE_CHANNEL.LIST_OPEN_TAB_ITEMS);
   },
   resize(size: { width?: number; height?: number }): Promise<void> {
     return ipcRenderer.invoke(COMMAND_PALETTE_CHANNEL.RESIZE, size);

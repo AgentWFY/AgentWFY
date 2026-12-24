@@ -12,6 +12,8 @@ export interface DesktopEventMap {
   'toggle-agent-chat': void
   'toggle-task-panel': void
   'focus-chat-input': void
+  'focus-url-bar': void
+  'open-find-bar': void
   'load-session': { sessionId: string; label: string }
   'open-session-in-chat': { sessionId: string; label: string }
   'close-current-session': void

@@ -3,6 +3,11 @@ import type { PageCloseAfterIdleMs, PageViewport } from '#shared/page/types.js';
 
 export type TabDataType = 'view' | 'file' | 'url'
 
+export interface TabLoadError {
+  code: number
+  description: string
+}
+
 export interface TabData {
   id: string
   tabId: string
@@ -14,6 +19,10 @@ export interface TabData {
   viewUpdatedAt: number | null
   viewChanged: boolean
   loading?: boolean
+  canGoBack?: boolean
+  canGoForward?: boolean
+  zoomPercent?: number
+  loadError?: TabLoadError | null
   pinned: boolean
   selected: boolean
   params: Record<string, string> | null
@@ -23,6 +32,14 @@ export interface TabData {
   expiresAt?: number | null
 }
 
+export interface RecentTabEntry {
+  type: 'url' | 'view'
+  title: string
+  target: string
+  kind?: 'view' | 'system' | 'plugin'
+  visitedAt: number
+}
+
 export interface TabState {
   tabs: TabData[]
   selectedTabId: string | null
@@ -30,9 +47,12 @@ export interface TabState {
 
 export interface TabViewEvent {
   tabId: string
-  type: 'did-start-loading' | 'did-stop-loading' | 'did-fail-load'
+  type: 'did-start-loading' | 'did-stop-loading' | 'did-fail-load' | 'found-in-page'
   errorCode?: number
   errorDescription?: string
+  activeMatchOrdinal?: number
+  matches?: number
+  finalUpdate?: boolean
 }
 
 export interface ViewConsoleLogEntry {
@@ -70,6 +90,7 @@ export interface TabViewBoundsPayload {
 export interface TabViewSetBoundsPayload {
   tabId: string
   bounds: TabViewBoundsPayload
+  baseBounds?: TabViewBoundsPayload
   visible: boolean
 }
 
@@ -79,4 +100,21 @@ export interface TabContextMenuPayload {
   tabId?: string
 }
 
-export type TabContextMenuAction = 'toggle-pin' | 'reload' | 'toggle-devtools' | null;
+export type TabContextMenuAction =
+  | 'toggle-pin'
+  | 'reload'
+  | 'toggle-devtools'
+  | 'back'
+  | 'forward'
+  | 'copy-url'
+  | 'open-external'
+  | 'duplicate-tab'
+  | null;
+
+export type BrowserMenuAction =
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'zoom-reset'
+  | 'find-in-page'
+  | 'toggle-devtools'
+  | null;

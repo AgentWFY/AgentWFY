@@ -178,6 +178,21 @@ export class TlTabView extends HTMLElement {
     }
   }
 
+  private getBaseTabAreaBounds(): TabViewBounds | undefined {
+    const container = this.closest('.tabs-container')
+    if (!container) return undefined
+    const rect = container.getBoundingClientRect()
+    const width = Math.max(0, Math.floor(rect.width))
+    const height = Math.max(0, Math.floor(rect.height))
+    if (width <= 0 || height <= 0) return undefined
+    return {
+      x: Math.max(0, Math.floor(rect.left)),
+      y: Math.max(0, Math.floor(rect.top)),
+      width,
+      height,
+    }
+  }
+
   private isViewVisible(bounds?: TabViewBounds): boolean {
     const nextBounds = bounds || this.getWrapperBounds()
     const MIN_VISIBLE_SIZE = 40
@@ -224,11 +239,13 @@ export class TlTabView extends HTMLElement {
     }
 
     const bounds = this.getWrapperBounds()
+    const baseBounds = this.getBaseTabAreaBounds()
     const visible = this.isViewVisible(bounds)
 
     void ipc.tabs.updateViewBounds({
       tabId,
       bounds,
+      baseBounds,
       visible,
     }).catch(() => {
       // Ignore bounds updates when main view is reloading or detached.

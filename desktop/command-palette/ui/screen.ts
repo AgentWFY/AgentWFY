@@ -12,6 +12,15 @@ export interface PaletteScreen {
   searchIsFilter: boolean
   navigable: boolean
   initialSearchValue?: string
+  /** Select the initial search text on activation (e.g. Go to URL pre-filled with current URL). */
+  selectInitialSearch?: boolean
+  /** Force section header labels even when breadcrumb is null. */
+  showSectionHeaders?: boolean
+  /** Force italic right-hand type labels (e.g. url / view / system / plugin). */
+  showTypeLabels?: boolean
+
+  /** Custom filter/synthesis hook for screens whose list adapts dynamically to the query. */
+  filterItems?(items: CommandPaletteItem[], query: string): CommandPaletteItem[]
 
   /** Heading rendered above the search field — for a screen that asks something
    *  too long to live inside a placeholder. */

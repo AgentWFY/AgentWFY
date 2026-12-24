@@ -11,6 +11,7 @@ import { storeRemove } from '../ipc/store.js';
 import { getGlobalValue } from '#shared/settings/config.js';
 import { globalConfigSet, globalConfigRemove, getGlobalConfigPath, ensureGlobalConfig } from '#shared/settings/global-config.js';
 import { SYSTEM_PREFIX, PLUGIN_PREFIX } from '#shared/system-config/keys.js';
+import { displayHostForTitle, normalizeUserUrl } from '#shared/page/url-utils.js';
 import { taskActionId, taskShortcutConfigKey, TASK_SHORTCUT_KEY_PREFIX } from '../shortcuts/task-actions.js';
 import {
   showOpenAgentDialog,
@@ -613,6 +614,13 @@ export class CommandPaletteManager {
         action: { type: 'enter-sessions' },
       },
       {
+        id: 'action:enter-open-tab',
+        title: 'Open Tab',
+        expandable: true,
+        group: 'Actions',
+        action: { type: 'enter-open-tab' },
+      },
+      {
         id: 'action:enter-tabs',
         title: 'Tabs',
         shortcut: ds('open-tabs-list'),
@@ -773,6 +781,88 @@ export class CommandPaletteManager {
         agentId: agent.agentId,
       },
     }));
+  }
+
+  async buildOpenTabItems(): Promise<CommandPaletteItem[]> {
+    const cacheRoot = this.deps.getCacheRoot();
+    const viewRows = await listViews(cacheRoot);
+    const viewsByName = new Map(viewRows.map((row) => [row.name, row]));
+
+    const formatViewMeta = (row: { name: string; title?: string | null; updated_at?: number | null }) => {
+      const viewTitle = row.title || row.name;
+      let displayTitle = viewTitle;
+      let typeLabel: 'view' | 'system' | 'plugin' = 'view';
+      if (row.name.startsWith(SYSTEM_PREFIX)) {
+        typeLabel = 'system';
+      } else if (row.name.startsWith(PLUGIN_PREFIX)) {
+        typeLabel = 'plugin';
+        const pluginName = row.name.split('.')[1];
+        if (pluginName) displayTitle = `${pluginName}: ${viewTitle}`;
+      }
+      return { displayTitle, viewTitle, typeLabel };
+    };
+
+    const recents = this.deps.getTabViewManager().getRecentTabs();
+    const recentItems: CommandPaletteItem[] = [];
+    const recentViewNames = new Set<string>();
+
+    for (const r of recents) {
+      if (recentItems.length >= 5) break;
+      if (r.type === 'url') {
+        const subtitle = r.target.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+        recentItems.push({
+          id: `recent:url:${r.target}`,
+          title: r.title || displayHostForTitle(r.target),
+          subtitle,
+          group: 'Recent',
+          typeLabel: 'url',
+          action: { type: 'open-url', url: r.target, title: r.title },
+        });
+      } else if (r.type === 'view') {
+        const row = viewsByName.get(r.target);
+        if (!row) continue;
+        recentViewNames.add(row.name);
+        const { displayTitle, viewTitle, typeLabel } = formatViewMeta(row);
+        recentItems.push({
+          id: `recent:view:${row.name}`,
+          title: displayTitle,
+          subtitle: row.name,
+          group: 'Recent',
+          typeLabel,
+          action: {
+            type: 'open-view',
+            viewName: row.name,
+            title: viewTitle,
+            viewUpdatedAt: row.updated_at ?? null,
+          },
+        });
+      }
+    }
+
+    // Order Views: user views first, then system, then plugin (deduped against Recent)
+    const rank = (name: string) => name.startsWith(SYSTEM_PREFIX) ? 1 : name.startsWith(PLUGIN_PREFIX) ? 2 : 0;
+    const sortedViews = viewRows
+      .filter((row) => !recentViewNames.has(row.name))
+      .sort((a, b) => rank(a.name) - rank(b.name));
+
+    const viewItems: CommandPaletteItem[] = sortedViews.map((row) => {
+      const { displayTitle, viewTitle, typeLabel } = formatViewMeta(row);
+      return {
+        id: `opentab:view:${row.name}`,
+        title: displayTitle,
+        subtitle: row.name,
+        group: 'Views',
+        typeLabel,
+        action: {
+          type: 'open-view',
+          viewName: row.name,
+          title: viewTitle,
+          viewUpdatedAt: row.updated_at ?? null,
+        },
+      };
+    });
+
+    return [...recentItems, ...viewItems];
   }
 
   async buildTabItems(): Promise<CommandPaletteItem[]> {
@@ -1093,6 +1183,30 @@ export class CommandPaletteManager {
         break;
       }
 
+      case 'open-url': {
+        const openUrlAction = action as Extract<CommandPaletteAction, { type: 'open-url' }>;
+        const normalized = normalizeUserUrl(openUrlAction.url);
+        if (!normalized) throw new Error(`Invalid URL: ${openUrlAction.url}`);
+        await this.deps.getPageTools().openClientPage({
+          source: { type: 'url', url: normalized },
+          title: openUrlAction.title || displayHostForTitle(normalized),
+        });
+        this.deps.focusPage();
+        break;
+      }
+
+      case 'navigate-url': {
+        const navAction = action as Extract<CommandPaletteAction, { type: 'navigate-url' }>;
+        const normalized = normalizeUserUrl(navAction.url);
+        if (!normalized) throw new Error(`Invalid URL: ${navAction.url}`);
+        this.hide({ focusMain: true });
+        this.deps.focusPage();
+        void this.deps.getTabViewManager().navigateTab(navAction.tabId, normalized).catch((err) => {
+          console.error('[command-palette] navigateTab failed:', err);
+        });
+        return;
+      }
+
       case 'select-tab': {
         const selectTabAction = action as Extract<CommandPaletteAction, { type: 'select-tab' }>;
         await this.deps.getTabViewManager().selectTabHandler({ tabId: selectTabAction.tabId });
@@ -1139,6 +1253,7 @@ export class CommandPaletteManager {
       case 'enter-agents':
       case 'enter-sessions':
       case 'enter-tabs':
+      case 'enter-open-tab':
       case 'enter-add-remote-agent':
         // Handled entirely in the palette UI
         return;

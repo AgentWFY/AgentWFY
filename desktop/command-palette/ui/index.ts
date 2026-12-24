@@ -9,6 +9,9 @@ import type { TaskDetailParams } from './screens/task-detail.js'
 import { AgentsScreen } from './screens/agents.js'
 import { SessionsScreen } from './screens/sessions.js'
 import { TabsScreen } from './screens/tabs.js'
+import { OpenTabScreen } from './screens/open-tab.js'
+import { GoToUrlScreen } from './screens/go-to-url.js'
+import type { GoToUrlParams } from './screens/go-to-url.js'
 import { AddAgentScreen } from './screens/add-agent.js'
 import { AddRemoteAgentScreen } from './screens/add-remote-agent.js'
 import { PickScreen } from './screens/pick.js'
@@ -28,6 +31,8 @@ const screenRegistry: Record<string, (bridge: CommandPaletteBridge, params?: Rec
   'agents': (bridge) => new AgentsScreen(bridge),
   'sessions': (bridge) => new SessionsScreen(bridge),
   'tabs': (bridge) => new TabsScreen(bridge),
+  'open-tab': (bridge, params) => new OpenTabScreen(bridge, { root: Boolean(params?.root) }),
+  'go-to-url': (bridge, params) => new GoToUrlScreen(bridge, params as GoToUrlParams | undefined),
   'add-agent': (bridge) => new AddAgentScreen(bridge),
   'add-remote-agent': (bridge) => new AddRemoteAgentScreen(bridge),
   'pick': (bridge, params) => new PickScreen(bridge, params as PickScreenParams | undefined),
@@ -64,8 +69,12 @@ function init(): void {
       return
     }
 
-    // Pick is a root screen so Esc closes the palette — popping back to normal would leave the pick unresolved.
-    if (screenId !== 'normal' && screenId !== 'pick') {
+    // Root screens close immediately on Esc instead of popping back to normal.
+    const isRootScreen = screenId === 'normal'
+      || screenId === 'pick'
+      || screenId === 'go-to-url'
+      || (screenId === 'open-tab' && Boolean(options.params?.root))
+    if (!isRootScreen) {
       const normalScreen = new NormalScreen(bridge)
       const targetScreen = factory(bridge, options.params)
       controller.resetAndPush(normalScreen, targetScreen)

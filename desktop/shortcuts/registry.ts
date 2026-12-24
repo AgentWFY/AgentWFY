@@ -3,6 +3,8 @@ export interface ActionDef {
   label: string;
   defaultKey?: string;
   configKey?: string;
+  /** Optional guard evaluated before consuming a keystroke; returning false lets the key pass through. */
+  canRun?: () => boolean;
   run: () => void | Promise<void>;
 }
 

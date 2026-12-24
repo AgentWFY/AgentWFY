@@ -293,6 +293,7 @@ registerFocusHandlers({
   focusPage: () => windowManager.focusPage(),
   focusApp: () => windowManager.focusApp(),
   setSidebarOpen: (open) => windowManager.setSidebarOpen(open),
+  setInputActive: (active) => windowManager.setInputActive(active),
 });
 registerPreviewCursorHandlers({
   getPreviewCursor: () => windowManager.getPreviewCursor(),

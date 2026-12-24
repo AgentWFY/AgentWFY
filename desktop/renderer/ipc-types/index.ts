@@ -1,5 +1,5 @@
 export type { SqlApi } from './sql.js'
-export type { TabsApi, TabViewBounds, UpdateTabViewBoundsRequest, TabContextMenuAction, TabContextMenuRequest, TabViewEvent, TabData, TabDataType, TabState } from './tabs.js'
+export type { TabsApi, TabViewBounds, UpdateTabViewBoundsRequest, TabContextMenuAction, BrowserMenuAction, TabContextMenuRequest, FindInPageRequest, TabViewEvent, TabData, TabDataType, TabState, RecentTabEntry } from './tabs.js'
 export type { PagesApi } from './pages.js'
 export type { StoreApi } from './store.js'
 export type { DialogApi } from './dialog.js'
@@ -95,6 +95,8 @@ export interface FocusApi {
   app(): Promise<void>
   /** With the sidebar closed the page owns the keyboard, whatever was clicked. */
   setSidebarOpen(open: boolean): Promise<void>
+  /** True while an inline renderer input (URL bar / Find bar) holds focus. */
+  setInputActive(active: boolean): Promise<void>
 }
 
 export interface PreviewCursorApi {

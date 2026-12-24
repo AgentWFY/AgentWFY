@@ -402,9 +402,15 @@ export class TlApp extends HTMLElement {
       .awfy-app-root.agent-sidebar-hidden.panel-toggle-hidden > .awfy-app-body:has(> .awfy-app-sidebar.closed) > .awfy-app-main-column > .awfy-app-header {
         padding-left: 78px;
       }
+      .awfy-app-root.agent-sidebar-hidden.tabs-hidden > .awfy-app-body:has(> .awfy-app-sidebar.closed) > .awfy-app-main-column .bb-toolbar {
+        padding-left: 73px;
+      }
       :root.traffic-lights-hidden .awfy-app-root.agent-sidebar-hidden > .awfy-app-body > .awfy-app-sidebar > .awfy-app-sidebar-top,
       :root.traffic-lights-hidden .awfy-app-root.agent-sidebar-hidden > .awfy-app-body:has(> .awfy-app-sidebar.closed) > .awfy-app-main-column > .awfy-app-header {
         padding-left: 0;
+      }
+      :root.traffic-lights-hidden .awfy-app-root.agent-sidebar-hidden.tabs-hidden > .awfy-app-body:has(> .awfy-app-sidebar.closed) > .awfy-app-main-column .bb-toolbar {
+        padding-left: 8px;
       }
       /* Agent sidebar border when chat panel is closed */
       awfy-agent-sidebar:has(+ .awfy-app-sidebar.closed) {
@@ -587,6 +593,7 @@ export class TlApp extends HTMLElement {
     this.rootEl.classList.toggle('agent-sidebar-visible', !this.isAgentSidebarHidden)
     this.rootEl.classList.toggle('agent-sidebar-hidden', navigator.platform.includes('Mac') && this.isAgentSidebarHidden)
     this.rootEl.classList.toggle('panel-toggle-hidden', this.isPanelToggleHidden)
+    this.rootEl.classList.toggle('tabs-hidden', this.isTabsHidden)
     this.statusLineEl.style.display = this.isStatusLineHidden ? 'none' : ''
     this.headerEl.style.display = this.isTabsHidden ? 'none' : ''
 

@@ -32,15 +32,49 @@ export class FocusManager {
   // page owns the keyboard whatever was clicked last. Starts open to match
   // the renderer, which reports every change.
   private sidebarOpen = true;
+  // True while an inline renderer input (e.g. URL bar or Find in Page) owns
+  // keyboard focus — keeps sync() from stealing keys back to the page even
+  // when the chat sidebar is closed.
+  private inputActive = false;
+  // Deferred return-to-page timer scheduled by noteAppFocused() when the
+  // sidebar is closed, giving a click on an inline renderer input (URL bar /
+  // Find bar) time to claim focus before handing keys back to the page.
+  private pendingReturnToPage: NodeJS.Timeout | null = null;
 
   constructor(deps: FocusManagerDeps) {
     this.deps = deps;
   }
 
+  private cancelPendingReturnToPage(): void {
+    if (this.pendingReturnToPage !== null) {
+      clearTimeout(this.pendingReturnToPage);
+      this.pendingReturnToPage = null;
+    }
+  }
+
   setSidebarOpen(open: boolean): void {
     if (this.sidebarOpen === open) return;
     this.sidebarOpen = open;
-    if (!open) this.sync();
+    if (open) {
+      this.cancelPendingReturnToPage();
+    } else if (!this.inputActive) {
+      this.sync();
+    }
+  }
+
+  setInputActive(active: boolean): void {
+    if (active) {
+      this.cancelPendingReturnToPage();
+      this.inputActive = true;
+      this.pageOwnsKeyboard = false;
+      this.sync();
+      return;
+    }
+    if (!this.inputActive) return;
+    this.inputActive = false;
+    if (!this.sidebarOpen) {
+      this.sync();
+    }
   }
 
   /** The user pointed at the page (clicked its tab, picked it in the palette). */
@@ -49,12 +83,15 @@ export class FocusManager {
     // the intent — otherwise the next page the agent opens would pull the
     // keyboard out of whatever the user is typing in.
     if (!this.deps.getOnScreenPage()) return;
+    this.cancelPendingReturnToPage();
+    this.inputActive = false;
     this.pageOwnsKeyboard = true;
     this.sync();
   }
 
   /** The app's UI wants to type (the chat input was opened). */
   focusApp(): void {
+    this.cancelPendingReturnToPage();
     this.pageOwnsKeyboard = false;
     this.sync();
   }
@@ -62,15 +99,44 @@ export class FocusManager {
   notePageFocused(contents: WebContents): void {
     // A page that is not on screen taking focus is Chromium's doing (a view
     // being attached), not the user's.
-    if (contents === this.deps.getOnScreenPage()) this.pageOwnsKeyboard = true;
+    if (contents === this.deps.getOnScreenPage()) {
+      this.cancelPendingReturnToPage();
+      this.inputActive = false;
+      this.pageOwnsKeyboard = true;
+    }
   }
 
   noteAppFocused(): void {
     this.pageOwnsKeyboard = false;
     // A click on the tab bar, the agent list, or the status line focuses the
-    // renderer. With the sidebar closed there is nothing there to type into —
-    // hand the keyboard back once the click has been delivered.
-    if (!this.sidebarOpen) setTimeout(() => this.sync(), 0);
+    // renderer. With the sidebar closed there is usually nothing there to type
+    // into — hand the keyboard back once the click has been delivered, unless
+    // an inline renderer input (URL bar / Find in Page) claimed focus.
+    if (this.sidebarOpen || this.inputActive) return;
+
+    this.cancelPendingReturnToPage();
+    this.pendingReturnToPage = setTimeout(() => {
+      this.pendingReturnToPage = null;
+      if (this.sidebarOpen || this.inputActive) return;
+      const rwc = this.deps.getRendererWebContents();
+      if (!rwc || rwc.isDestroyed()) return;
+      void rwc.executeJavaScript(
+        "(() => { const a = document.activeElement; return Boolean((a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) || document.querySelector('.bb-url-wrap.editing')); })()",
+        true,
+      ).then((hasEditable) => {
+        if (hasEditable) {
+          this.inputActive = true;
+          return;
+        }
+        if (!this.sidebarOpen && !this.inputActive) {
+          this.sync();
+        }
+      }).catch(() => {
+        if (!this.sidebarOpen && !this.inputActive) {
+          this.sync();
+        }
+      });
+    }, 80);
   }
 
   /** Put the keyboard where it belongs now. Never raises the window: focusing
@@ -82,7 +148,7 @@ export class FocusManager {
     if (this.deps.overlayHasKeyboard()) return;
 
     const page = this.deps.getOnScreenPage();
-    const target = page && (this.pageOwnsKeyboard || !this.sidebarOpen)
+    const target = page && !this.inputActive && (this.pageOwnsKeyboard || !this.sidebarOpen)
       ? page
       : this.deps.getRendererWebContents();
     if (target && !target.isDestroyed()) {

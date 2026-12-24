@@ -106,8 +106,11 @@ if (isApp) {
       updateViewBounds(request: unknown): Promise<void> {
         return ipcRenderer.invoke(Channels.tabs.updateViewBounds, request);
       },
-      showContextMenu(request: unknown): Promise<'toggle-pin' | 'reload' | 'toggle-devtools' | null> {
+      showContextMenu(request: unknown) {
         return ipcRenderer.invoke(Channels.tabs.showContextMenu, request);
+      },
+      showBrowserMenu(request: unknown) {
+        return ipcRenderer.invoke(Channels.tabs.showBrowserMenu, request);
       },
       onViewEvent(callback: (detail: PushMap['tabs:viewEvent']) => void): () => void {
         return typedOn(Channels.tabs.viewEvent, callback);
@@ -129,6 +132,33 @@ if (isApp) {
       },
       toggleDevTools(tabId: string): Promise<void> {
         return ipcRenderer.invoke(Channels.tabs.toggleDevTools, tabId);
+      },
+      navigate(tabId: string, url: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.navigate, { tabId, url });
+      },
+      goBack(tabId: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.goBack, tabId);
+      },
+      goForward(tabId: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.goForward, tabId);
+      },
+      stopLoading(tabId: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.stopLoading, tabId);
+      },
+      zoomIn(tabId: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.zoomIn, tabId);
+      },
+      zoomOut(tabId: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.zoomOut, tabId);
+      },
+      zoomReset(tabId: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.zoomReset, tabId);
+      },
+      findInPage(request: unknown): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.findInPage, request);
+      },
+      stopFindInPage(tabId: string): Promise<void> {
+        return ipcRenderer.invoke(Channels.tabs.stopFindInPage, tabId);
       },
       describe(): Promise<unknown> {
         return ipcRenderer.invoke(Channels.tabs.describe);
@@ -369,6 +399,9 @@ if (isApp) {
       },
       setSidebarOpen(open: boolean): Promise<void> {
         return ipcRenderer.invoke(Channels.focus.setSidebarOpen, open);
+      },
+      setInputActive(active: boolean): Promise<void> {
+        return ipcRenderer.invoke(Channels.focus.setInputActive, active);
       },
     },
     agentSidebar: {

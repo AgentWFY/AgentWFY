@@ -1,8 +1,11 @@
-import { BaseWindow, BrowserWindow, Menu, nativeTheme, WebContents, WebContentsView, type IpcMainInvokeEvent, type MenuItemConstructorOptions, type Rectangle } from 'electron';
+import { BaseWindow, BrowserWindow, clipboard, Menu, nativeTheme, shell, WebContents, WebContentsView, type IpcMainInvokeEvent, type MenuItemConstructorOptions, type Rectangle } from 'electron';
 import crypto from 'crypto';
 import path from 'path';
 import { getViewByName } from '#shared/db/views.js';
 import { encodeAgentFilePath } from '#shared/protocol/view-document.js';
+import { BROWSER_BAR_HEIGHT, displayHostForTitle, normalizeUserUrl, parseBrowserBarMode } from '#shared/page/url-utils.js';
+import { getConfigValue } from '#shared/settings/config.js';
+import { SYSTEM_PREFIX, PLUGIN_PREFIX, SystemConfigKeys } from '#shared/system-config/keys.js';
 import { agentHostname } from './protocol/agent-hostname.js';
 import { Channels } from './ipc/channels.cjs';
 import type { SendToRenderer } from './ipc/schema.js';
@@ -34,6 +37,8 @@ import type { DesktopPageStage } from './page/desktop-page-stage.js';
 import { DesktopPageDebugger } from './page/desktop-page-debugger.js';
 import { DesktopTabPresenter } from './page/desktop-tab-presenter.js';
 import type {
+  BrowserMenuAction,
+  RecentTabEntry,
   TabContextMenuAction,
   TabContextMenuPayload,
   TabData,
@@ -45,6 +50,8 @@ import type {
   TabViewState,
 } from './page/desktop-page-types.js';
 export type {
+  BrowserMenuAction,
+  RecentTabEntry,
   TabContextMenuAction,
   TabData,
   TabDataType,
@@ -55,6 +62,8 @@ export type {
 // --- Types & Constants ---
 
 const VIEW_LOG_BUFFER_MAX = 1000;
+const RECENT_TABS_MAX = 20;
+const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 const CAPTURE_PAGE_ATTEMPT_TIMEOUT_MS = 1000;
 const CAPTURE_PAGE_RETRY_BUDGET_MS = 2000;
 const CAPTURE_CDP_TIMEOUT_MS = 3000;
@@ -184,6 +193,8 @@ export class TabViewManager {
   private readonly tabViewsByTabId = new Map<string, TabViewState>();
   private readonly hibernateTimers = new Map<string, NodeJS.Timeout>();
   private readonly wakePaintPromises = new Map<string, Promise<void>>();
+  private readonly lastFindQueryByTabId = new Map<string, string>();
+  private readonly recentTabs: RecentTabEntry[] = [];
   private readonly presenter: DesktopTabPresenter;
   private readonly layout: DesktopPageLayout;
   private readonly pageDebugger: DesktopPageDebugger;
@@ -200,6 +211,16 @@ export class TabViewManager {
         const state = this.tabViewsByTabId.get(tabId);
         return Boolean(state && !state.headless && state.loading);
       },
+      getTabNavState: (tabId) => {
+        const state = this.tabViewsByTabId.get(tabId);
+        if (!state || state.headless || state.webContents.isDestroyed()) return null;
+        const wc = state.webContents;
+        return {
+          canGoBack: wc.navigationHistory.canGoBack(),
+          canGoForward: wc.navigationHistory.canGoForward(),
+          zoomPercent: Math.round(wc.getZoomFactor() * 100),
+        };
+      },
     });
     this.layout = new DesktopPageLayout({
       getMainWindow: this.deps.getMainWindow,
@@ -208,6 +229,10 @@ export class TabViewManager {
       getTabById: (tabId) => this.tabById(tabId),
       getTabViewState: (tabId) => this.tabViewsByTabId.get(tabId),
       listTabViewStates: () => this.tabViewsByTabId.values(),
+      getBrowserBarHeight: () => {
+        const mode = parseBrowserBarMode(getConfigValue(this.deps.cacheRoot, SystemConfigKeys.browserBar));
+        return BROWSER_BAR_HEIGHT[mode];
+      },
     });
     this.pageDebugger = new DesktopPageDebugger({
       resolveTabViewState: (tabId) => this.resolveTabViewState(tabId),
@@ -374,21 +399,41 @@ export class TabViewManager {
 
     wc.on('did-start-loading', () => {
       state.loading = true;
+      if (this.presenter.updateTab(tabId, { loadError: null })) {
+        this.pushStateToRenderer();
+      }
       this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-start-loading' });
     });
 
     wc.on('did-stop-loading', () => {
       state.loading = false;
       this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-stop-loading' });
+      if (options?.tabType === 'url') {
+        this.pushStateToRenderer();
+      }
     });
 
-    wc.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame) {
         return;
       }
 
       if (errorCode !== -3) {
         state.loading = false;
+        if (options?.tabType === 'url') {
+          const validHttpUrl = typeof validatedURL === 'string' && /^https?:\/\//i.test(validatedURL)
+            ? validatedURL
+            : null;
+          const tab = this.tabById(tabId);
+          this.presenter.updateTab(tabId, {
+            ...(validHttpUrl ? { target: validHttpUrl } : {}),
+            ...(validHttpUrl && tab && (!tab.title || tab.title === 'Web Page')
+              ? { title: displayHostForTitle(validHttpUrl) }
+              : {}),
+            loadError: { code: errorCode, description: errorDescription || 'Failed to load page' },
+          });
+          this.pushStateToRenderer();
+        }
       }
 
       this.deps.sendToRenderer(Channels.tabs.viewEvent, {
@@ -398,6 +443,104 @@ export class TabViewManager {
         errorDescription,
       });
     });
+
+    if (options?.tabType === 'url') {
+      const syncNavigatedUrl = (url: string) => {
+        if (!url || url === 'about:blank') return;
+        const tab = this.tabById(tabId);
+        const nextTitle = tab && (!tab.title || tab.title === 'Web Page')
+          ? displayHostForTitle(url)
+          : undefined;
+        this.presenter.updateTab(tabId, {
+          target: url,
+          loadError: null,
+          ...(nextTitle ? { title: nextTitle } : {}),
+        });
+        const updated = this.tabById(tabId);
+        if (updated) {
+          this.recordRecentTab({
+            type: 'url',
+            title: updated.title || displayHostForTitle(url),
+            target: url,
+          });
+        }
+        this.pushStateToRenderer();
+      };
+
+      wc.on('did-navigate', (_event, url) => {
+        this.lastFindQueryByTabId.delete(tabId);
+        syncNavigatedUrl(url);
+      });
+
+      wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+        if (!isMainFrame) return;
+        syncNavigatedUrl(url);
+      });
+
+      wc.on('page-title-updated', (_event, rawTitle) => {
+        const trimmed = (rawTitle || '').trim();
+        const tab = this.tabById(tabId);
+        if (!tab) return;
+        const nextTitle = trimmed || (tab.target ? displayHostForTitle(tab.target) : 'Web Page');
+        if (this.presenter.updateTab(tabId, { title: nextTitle })) {
+          if (tab.target) {
+            this.recordRecentTab({ type: 'url', title: nextTitle, target: tab.target });
+          }
+          this.pushStateToRenderer();
+        }
+      });
+
+      wc.on('found-in-page', (_event, result) => {
+        this.deps.sendToRenderer(Channels.tabs.viewEvent, {
+          tabId,
+          type: 'found-in-page',
+          activeMatchOrdinal: result.activeMatchOrdinal,
+          matches: result.matches,
+          finalUpdate: result.finalUpdate,
+        });
+      });
+
+      wc.setWindowOpenHandler(({ url, disposition, features }) => {
+        const isPopupFeatures = /\b(width|height)\s*=/i.test(features || '');
+        if (!url || url === 'about:blank' || isPopupFeatures) {
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              webPreferences: {
+                session: this.deps.webSession,
+                contextIsolation: true,
+                nodeIntegration: false,
+                webSecurity: true,
+              },
+            },
+          };
+        }
+
+        let parsed: URL | null = null;
+        try {
+          parsed = new URL(url);
+        } catch {
+          return { action: 'deny' };
+        }
+
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          if (parsed.protocol !== 'javascript:' && parsed.protocol !== 'data:') {
+            void shell.openExternal(url).catch(() => {});
+          }
+          return { action: 'deny' };
+        }
+
+        const select = disposition !== 'background-tab';
+        void this.openPageView({
+          source: { type: 'url', url: parsed.toString() },
+          select,
+          insertAfterTabId: tabId,
+        }).catch((err) => {
+          console.warn('[tabs] failed to open new URL tab from link:', err);
+        });
+        return { action: 'deny' };
+      });
+    }
 
     wc.on('render-process-gone', () => {
       if (state.loading) {
@@ -703,7 +846,8 @@ export class TabViewManager {
 
     const visible = Boolean(input.visible);
     const bounds = normalizeTabViewBounds(input.bounds);
-    this.layout.applyRendererBounds(state, bounds, visible);
+    const baseBounds = input.baseBounds ? normalizeTabViewBounds(input.baseBounds) : null;
+    this.layout.applyRendererBounds(state, bounds, visible, baseBounds);
     this.syncHibernationSchedules();
   }
 
@@ -716,6 +860,7 @@ export class TabViewManager {
     this.clearHeadlessIdleTimer(tabId);
     this.clearHibernateTimer(tabId);
     this.wakePaintPromises.delete(tabId);
+    this.lastFindQueryByTabId.delete(tabId);
     this.cleanupDebuggerForTab(tabId);
 
     this.tabViewsByTabId.delete(tabId);
@@ -840,6 +985,18 @@ export class TabViewManager {
     }
 
     return this.trackNavigationLoad(state, () => {
+      const tab = this.tabById(tabId);
+      if (tab?.type === 'url' && tab.target) {
+        const currentUrl = state.webContents.getURL();
+        if (
+          tab.loadError
+          || !currentUrl
+          || currentUrl === 'about:blank'
+          || currentUrl.startsWith('chrome-error://')
+        ) {
+          return state.webContents.loadURL(tab.target);
+        }
+      }
       state.webContents.reload();
     });
   }
@@ -933,6 +1090,7 @@ export class TabViewManager {
     closeAfterIdleMs?: PageCloseAfterIdleMs;
     params?: Record<string, string>;
     select?: boolean;
+    insertAfterTabId?: string;
   }): Promise<{ pageId: string }> {
     const type: TabDataType = request.source.type === 'url'
       ? 'url'
@@ -978,7 +1136,7 @@ export class TabViewManager {
     const expiresAt = typeof closeAfterIdleMs === 'number' ? now + closeAfterIdleMs : null;
     const viewUpdatedAt = type === 'view' ? await this.resolveViewUpdatedAt(target) : null;
     const defaultTitle = type === 'url'
-      ? 'Web Page'
+      ? displayHostForTitle(target)
       : type === 'file'
         ? (path.posix.basename(target.replace(/\\/g, '/')) || 'File View')
         : 'Agent View';
@@ -1012,7 +1170,15 @@ export class TabViewManager {
       return { pageId: tabId };
     }
 
-    this.presenter.addTab(tab, { select: shouldSelect });
+    this.presenter.addTab(tab, { select: shouldSelect, insertAfterTabId: request.insertAfterTabId });
+    if (type === 'view') {
+      const kind: RecentTabEntry['kind'] = target.startsWith(SYSTEM_PREFIX)
+        ? 'system'
+        : target.startsWith(PLUGIN_PREFIX)
+          ? 'plugin'
+          : 'view';
+      this.recordRecentTab({ type: 'view', title: tab.title, target, kind });
+    }
     const state = this.createClientTabViewState(tabId, target, { tabType: type });
     this.layout.placeClientTab(state, shouldSelect);
     this.syncHibernationSchedules();
@@ -1337,7 +1503,259 @@ export class TabViewManager {
     this.pushStateToRenderer();
   }
 
-  // --- Context menu ---
+  // --- Browser navigation, zoom, find & recent tabs ---
+
+  private recordRecentTab(entry: {
+    type: 'url' | 'view';
+    title: string;
+    target: string;
+    kind?: 'view' | 'system' | 'plugin';
+  }): void {
+    if (!entry.target) return;
+    const existingIdx = this.recentTabs.findIndex(
+      (r) => r.type === entry.type && r.target === entry.target,
+    );
+    if (existingIdx >= 0) {
+      this.recentTabs.splice(existingIdx, 1);
+    }
+    this.recentTabs.unshift({
+      type: entry.type,
+      title: entry.title || (entry.type === 'url' ? displayHostForTitle(entry.target) : entry.target),
+      target: entry.target,
+      kind: entry.kind,
+      visitedAt: Date.now(),
+    });
+    if (this.recentTabs.length > RECENT_TABS_MAX) {
+      this.recentTabs.length = RECENT_TABS_MAX;
+    }
+  }
+
+  getRecentTabs(): RecentTabEntry[] {
+    return this.recentTabs.map((r) => ({ ...r }));
+  }
+
+  private resolveClientUrlTab(tabId: string): { tab: TabData; state: TabViewState } | null {
+    const tab = this.tabById(tabId);
+    if (!tab || tab.headless || tab.type !== 'url') return null;
+    const state = this.tabViewsByTabId.get(tabId);
+    if (!state || state.headless || state.webContents.isDestroyed()) return null;
+    return { tab, state };
+  }
+
+  async navigateTab(tabId: string, rawUrl: string): Promise<void> {
+    const resolved = this.resolveClientUrlTab(tabId);
+    if (!resolved) return;
+    const normalized = normalizeUserUrl(rawUrl);
+    if (!normalized) {
+      throw new Error(`Invalid URL: ${rawUrl}`);
+    }
+    const { state } = resolved;
+    this.layout.wakeClientTab(state);
+    this.scheduleTabHibernation(tabId, { reset: true });
+    this.presenter.updateTab(tabId, {
+      target: normalized,
+      title: displayHostForTitle(normalized),
+      loadError: null,
+    });
+    this.pushStateToRenderer();
+    await this.trackNavigationLoad(state, () => state.webContents.loadURL(normalized));
+  }
+
+  goBack(tabId: string): void {
+    const resolved = this.resolveClientUrlTab(tabId);
+    if (!resolved) return;
+    const wc = resolved.state.webContents;
+    if (!wc.navigationHistory.canGoBack()) return;
+    this.layout.wakeClientTab(resolved.state);
+    wc.navigationHistory.goBack();
+  }
+
+  goForward(tabId: string): void {
+    const resolved = this.resolveClientUrlTab(tabId);
+    if (!resolved) return;
+    const wc = resolved.state.webContents;
+    if (!wc.navigationHistory.canGoForward()) return;
+    this.layout.wakeClientTab(resolved.state);
+    wc.navigationHistory.goForward();
+  }
+
+  goBackCurrentTab(): void {
+    const id = this.presenter.getSelectedTabId();
+    if (id) this.goBack(id);
+  }
+
+  goForwardCurrentTab(): void {
+    const id = this.presenter.getSelectedTabId();
+    if (id) this.goForward(id);
+  }
+
+  stopLoading(tabId: string): void {
+    const state = this.tabViewsByTabId.get(tabId);
+    if (!state || state.headless || state.webContents.isDestroyed()) return;
+    state.webContents.stop();
+  }
+
+  private applyZoomStep(tabId: string, direction: 1 | -1 | 0): void {
+    const resolved = this.resolveClientUrlTab(tabId);
+    if (!resolved) return;
+    const wc = resolved.state.webContents;
+    if (direction === 0) {
+      wc.setZoomFactor(1);
+    } else {
+      const current = wc.getZoomFactor();
+      let next = current;
+      if (direction > 0) {
+        next = ZOOM_STEPS.find((z) => z > current + 0.01) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1];
+      } else {
+        for (let i = ZOOM_STEPS.length - 1; i >= 0; i--) {
+          if (ZOOM_STEPS[i] < current - 0.01) {
+            next = ZOOM_STEPS[i];
+            break;
+          }
+        }
+      }
+      wc.setZoomFactor(next);
+    }
+    this.pushStateToRenderer();
+  }
+
+  zoomIn(tabId: string): void { this.applyZoomStep(tabId, 1); }
+  zoomOut(tabId: string): void { this.applyZoomStep(tabId, -1); }
+  zoomReset(tabId: string): void { this.applyZoomStep(tabId, 0); }
+
+  zoomCurrentTab(direction: 1 | -1 | 0): void {
+    const id = this.presenter.getSelectedTabId();
+    if (id) this.applyZoomStep(id, direction);
+  }
+
+  findInPage(
+    tabId: string,
+    text: string,
+    options?: { forward?: boolean; findNext?: boolean },
+  ): void {
+    const resolved = this.resolveClientUrlTab(tabId);
+    if (!resolved) return;
+    const wc = resolved.state.webContents;
+    const query = text ?? '';
+    if (!query) {
+      this.lastFindQueryByTabId.delete(tabId);
+      wc.stopFindInPage('clearSelection');
+      this.deps.sendToRenderer(Channels.tabs.viewEvent, {
+        tabId,
+        type: 'found-in-page',
+        activeMatchOrdinal: 0,
+        matches: 0,
+        finalUpdate: true,
+      });
+      return;
+    }
+    // Electron's `findNext` maps directly to Blink's `new_session`:
+    //   true  = begin a new find session (initial search / query change)
+    //   false = step forward/backward within the active find session
+    const isNewSession = !options?.findNext || this.lastFindQueryByTabId.get(tabId) !== query;
+    this.lastFindQueryByTabId.set(tabId, query);
+    wc.findInPage(query, {
+      forward: options?.forward ?? true,
+      findNext: isNewSession,
+    });
+  }
+
+  stopFindInPage(tabId: string): void {
+    this.lastFindQueryByTabId.delete(tabId);
+    const resolved = this.resolveClientUrlTab(tabId);
+    if (!resolved) return;
+    resolved.state.webContents.stopFindInPage('clearSelection');
+  }
+
+  async duplicateTab(tabId: string): Promise<void> {
+    const tab = this.tabById(tabId);
+    if (!tab || tab.headless || !tab.target) return;
+    const source: PageSource = tab.type === 'url'
+      ? { type: 'url', url: tab.target }
+      : tab.type === 'file'
+        ? { type: 'file', path: tab.target, ...(tab.params ? { params: tab.params } : {}) }
+        : { type: 'view', name: tab.target, ...(tab.params ? { params: tab.params } : {}) };
+    await this.openPageView({
+      source,
+      title: tab.title,
+      select: true,
+      insertAfterTabId: tabId,
+    });
+  }
+
+  // --- Context menus ---
+
+  showNativeBrowserMenu(
+    event: IpcMainInvokeEvent,
+    payload: unknown,
+  ): Promise<BrowserMenuAction> {
+    const ownerWindow = BrowserWindow.fromWebContents(event.sender) ?? this.deps.getMainWindow();
+    if (!ownerWindow || ownerWindow.isDestroyed()) {
+      return Promise.resolve(null);
+    }
+
+    const { x, y, tabId } = normalizeTabContextMenuPayload(payload);
+    if (!tabId) return Promise.resolve(null);
+    const resolved = this.resolveClientUrlTab(tabId);
+    if (!resolved) return Promise.resolve(null);
+
+    const zoomPct = Math.round(resolved.state.webContents.getZoomFactor() * 100);
+    let selectedAction: BrowserMenuAction = null;
+
+    const template: MenuItemConstructorOptions[] = [
+      {
+        label: 'Zoom In',
+        click: () => {
+          selectedAction = 'zoom-in';
+          this.zoomIn(tabId);
+        },
+      },
+      {
+        label: 'Zoom Out',
+        click: () => {
+          selectedAction = 'zoom-out';
+          this.zoomOut(tabId);
+        },
+      },
+      {
+        label: zoomPct === 100 ? 'Actual Size (100%)' : `Reset Zoom (${zoomPct}%)`,
+        enabled: zoomPct !== 100,
+        click: () => {
+          selectedAction = 'zoom-reset';
+          this.zoomReset(tabId);
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Find in Page',
+        click: () => {
+          selectedAction = 'find-in-page';
+          this.deps.handleAction?.('find-in-page');
+        },
+      },
+      {
+        label: 'Toggle DevTools',
+        click: () => {
+          selectedAction = 'toggle-devtools';
+          this.toggleDevTools(tabId);
+        },
+      },
+    ];
+
+    const menu = Menu.buildFromTemplate(template);
+    return new Promise<BrowserMenuAction>((resolve) => {
+      try {
+        menu.popup({
+          window: ownerWindow,
+          x,
+          y,
+          callback: () => resolve(selectedAction),
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+  }
 
   showNativeTabContextMenu(
     event: IpcMainInvokeEvent,
@@ -1352,16 +1770,72 @@ export class TabViewManager {
     const tab = tabId ? this.tabById(tabId) : undefined;
     const pinned = tab?.pinned ?? false;
     const viewChanged = tab?.viewChanged ?? false;
+    const isUrlTab = tab?.type === 'url';
     let selectedAction: TabContextMenuAction = null;
 
     const template: MenuItemConstructorOptions[] = [];
 
-    if (viewChanged && tabId) {
+    if (isUrlTab && tabId) {
+      const resolved = this.resolveClientUrlTab(tabId);
+      const wc = resolved?.state.webContents;
+      const canBack = Boolean(wc && wc.navigationHistory.canGoBack());
+      const canFwd = Boolean(wc && wc.navigationHistory.canGoForward());
+      template.push(
+        {
+          label: 'Back',
+          enabled: canBack,
+          click: () => {
+            selectedAction = 'back';
+            this.goBack(tabId);
+          },
+        },
+        {
+          label: 'Forward',
+          enabled: canFwd,
+          click: () => {
+            selectedAction = 'forward';
+            this.goForward(tabId);
+          },
+        },
+        {
+          label: 'Reload',
+          click: () => {
+            selectedAction = 'reload';
+            void this.reloadTabHandler({ tabId });
+          },
+        },
+        { type: 'separator' },
+        {
+          label: 'Copy URL',
+          enabled: Boolean(tab.target),
+          click: () => {
+            selectedAction = 'copy-url';
+            if (tab.target) clipboard.writeText(tab.target);
+          },
+        },
+        {
+          label: 'Open in Default Browser',
+          enabled: Boolean(tab.target),
+          click: () => {
+            selectedAction = 'open-external';
+            if (tab.target) void shell.openExternal(tab.target).catch(() => {});
+          },
+        },
+        {
+          label: 'Duplicate Tab',
+          click: () => {
+            selectedAction = 'duplicate-tab';
+            void this.duplicateTab(tabId).catch(() => {});
+          },
+        },
+        { type: 'separator' },
+      );
+    } else if (viewChanged && tabId) {
       template.push({
         label: 'Reload',
         click: () => {
           selectedAction = 'reload';
-          this.reloadTabHandler({ tabId: tabId! });
+          void this.reloadTabHandler({ tabId });
         },
       });
     }
@@ -1379,7 +1853,7 @@ export class TabViewManager {
         label: 'Toggle DevTools',
         click: () => {
           selectedAction = 'toggle-devtools';
-          this.toggleDevTools(tabId!);
+          this.toggleDevTools(tabId);
         },
       });
     }

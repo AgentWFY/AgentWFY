@@ -11,6 +11,8 @@ interface DesktopPageLayoutDeps {
   getTabById: (tabId: string) => TabData | undefined;
   getTabViewState: (tabId: string) => TabViewState | undefined;
   listTabViewStates: () => Iterable<TabViewState>;
+  /** Height in CSS pixels of the browser toolbar shown above URL tabs (0 when hidden). */
+  getBrowserBarHeight: () => number;
 }
 
 /**
@@ -22,10 +24,11 @@ interface DesktopPageLayoutDeps {
  */
 export class DesktopPageLayout {
   private readonly deps: DesktopPageLayoutDeps;
-  // Per-agent remembered tab area bounds so switching between agents with
-  // different sidebar states (open vs closed) doesn't briefly paint a tab
-  // across the incoming agent's sidebar before the renderer measures layout.
-  private agentTabAreaBounds: Rectangle | null = null;
+  // Per-agent remembered base tab-area bounds (excluding per-tab chrome such
+  // as the URL browser bar) so switching between agents or between view and
+  // URL tabs places the incoming WebContentsView at its exact final bounds on
+  // frame 0 with zero vertical jump.
+  private baseTabAreaBounds: Rectangle | null = null;
   // True while zen mode hides the tab area. Placement paths keep every tab
   // parked in Layer 0 (behind rendererView) at real non-zero bounds.
   private collapsed = false;
@@ -100,10 +103,29 @@ export class DesktopPageLayout {
     };
   }
 
-  getSelectedBounds(): Rectangle | null {
-    return this.agentTabAreaBounds
-      ? { ...this.agentTabAreaBounds }
+  getBoundsForTab(tabId: string | null): Rectangle | null {
+    const base = this.baseTabAreaBounds
+      ? { ...this.baseTabAreaBounds }
       : this.deps.getStage().getTabAreaBounds();
+    if (!base) return null;
+
+    const tab = tabId ? this.deps.getTabById(tabId) : undefined;
+    if (tab?.type === 'url') {
+      const barH = this.deps.getBrowserBarHeight();
+      if (barH > 0) {
+        return {
+          x: base.x,
+          y: base.y + barH,
+          width: base.width,
+          height: Math.max(1, base.height - barH),
+        };
+      }
+    }
+    return base;
+  }
+
+  getSelectedBounds(): Rectangle | null {
+    return this.getBoundsForTab(this.deps.getSelectedTabId());
   }
 
   /** Whether the selected page is drawn at all — false for an inactive agent
@@ -134,19 +156,25 @@ export class DesktopPageLayout {
   placeClientTab(state: TabViewState, shouldSelect: boolean): void {
     if (state.headless || !state.view) return;
     const stage = this.deps.getStage();
+    const targetBounds = this.getBoundsForTab(state.tabId);
 
     if (shouldSelect && this.isShowingPages()) {
-      stage.showOnStage(state.view, this.getSelectedBounds(), {
+      stage.showOnStage(state.view, targetBounds, {
         allowReplacingOwnPageFocus: true,
         isSameAgentPage: (wc) => this.isOwnPage(wc),
       });
     } else {
-      stage.parkInBackground(state.view, this.getSelectedBounds());
+      stage.parkInBackground(state.view, targetBounds);
     }
   }
 
   /** Handle a renderer-reported bounds sync for a client tab. */
-  applyRendererBounds(state: TabViewState, bounds: Rectangle, visible: boolean): void {
+  applyRendererBounds(
+    state: TabViewState,
+    bounds: Rectangle,
+    visible: boolean,
+    baseBounds?: Rectangle | null,
+  ): void {
     if (state.headless || !state.view) return;
     const stage = this.deps.getStage();
 
@@ -168,8 +196,11 @@ export class DesktopPageLayout {
     }
 
     if (visible && bounds.width > 0 && bounds.height > 0) {
-      this.agentTabAreaBounds = { ...bounds };
-      stage.setTabAreaBounds(bounds);
+      const nextBase = baseBounds && baseBounds.width > 0 && baseBounds.height > 0
+        ? { ...baseBounds }
+        : this.deriveBaseBounds(state.tabId, bounds);
+      this.baseTabAreaBounds = nextBase;
+      stage.setTabAreaBounds(nextBase);
       stage.showOnStage(state.view, bounds, {
         allowReplacingOwnPageFocus: true,
         isSameAgentPage: (wc) => this.isOwnPage(wc),
@@ -179,6 +210,22 @@ export class DesktopPageLayout {
       // sidebar drag): park behind rendererView without collapsing viewport to 0x0.
       stage.parkInBackground(state.view);
     }
+  }
+
+  private deriveBaseBounds(tabId: string, bounds: Rectangle): Rectangle {
+    const tab = this.deps.getTabById(tabId);
+    if (tab?.type === 'url') {
+      const barH = this.deps.getBrowserBarHeight();
+      if (barH > 0) {
+        return {
+          x: bounds.x,
+          y: Math.max(0, bounds.y - barH),
+          width: bounds.width,
+          height: bounds.height + barH,
+        };
+      }
+    }
+    return { ...bounds };
   }
 
   promoteSelectedToFront(): void {

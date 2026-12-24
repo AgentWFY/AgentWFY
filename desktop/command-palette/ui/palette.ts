@@ -110,12 +110,14 @@ export class PaletteController {
     if (screen.breadcrumb) {
       this.breadcrumbEl.className = 'breadcrumb visible'
       this.breadcrumbEl.innerHTML = ''
-      const backBtn = document.createElement('button')
-      backBtn.className = 'bc-back'
-      backBtn.type = 'button'
-      backBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>'
-      backBtn.addEventListener('click', () => this.pop())
-      this.breadcrumbEl.appendChild(backBtn)
+      if (this.stack.length > 1) {
+        const backBtn = document.createElement('button')
+        backBtn.className = 'bc-back'
+        backBtn.type = 'button'
+        backBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>'
+        backBtn.addEventListener('click', () => this.pop())
+        this.breadcrumbEl.appendChild(backBtn)
+      }
       const segments = screen.breadcrumb.split('\u203A').map(s => s.trim()).filter(Boolean)
       segments.forEach((seg, i) => {
         const span = document.createElement('span')
@@ -158,6 +160,9 @@ export class PaletteController {
       this.resultsEl.focus()
     } else {
       this.searchInput.focus()
+      if (screen.selectInitialSearch && this.searchInput.value.length > 0) {
+        this.searchInput.select()
+      }
     }
   }
 
@@ -175,8 +180,13 @@ export class PaletteController {
   }
 
   private applyFilter(): void {
+    const screen = this.currentScreen
     const query = this.searchInput.value.trim()
-    this.filtered = this.items.filter((item) => this.scoreMatches(item, query))
+    if (screen?.filterItems) {
+      this.filtered = screen.filterItems(this.items, query)
+    } else {
+      this.filtered = this.items.filter((item) => this.scoreMatches(item, query))
+    }
     this.clampSelectedIndex()
     this.render()
   }
@@ -225,9 +235,11 @@ export class PaletteController {
       return
     }
 
-    const showTypeLabels = screen.breadcrumb === null
+    const showTypeLabels = screen.showTypeLabels ?? (screen.breadcrumb === null)
     const uniqueGroups = new Set(this.filtered.map(i => i.group))
-    const showSectionHeaders = screen.breadcrumb !== null && uniqueGroups.size > 1
+    const showSectionHeaders = screen.showSectionHeaders
+      ? uniqueGroups.size > 0 && !(uniqueGroups.size === 1 && uniqueGroups.has('URL'))
+      : (screen.breadcrumb !== null && uniqueGroups.size > 1)
     const isSettingsLayout = this.filtered.some(i => i.settingValue !== undefined && i.settingValue !== 'current')
 
     let lastGroup = ''
@@ -273,7 +285,7 @@ export class PaletteController {
       itemButton.appendChild(contentEl)
 
       if (showTypeLabels) {
-        const typeLabel = PaletteController.TYPE_LABELS[item.group]
+        const typeLabel = item.typeLabel ?? PaletteController.TYPE_LABELS[item.group]
         if (typeLabel) {
           const typeEl = document.createElement('span')
           typeEl.className = 'item-type'

@@ -1,10 +1,14 @@
 import type { TabData, TabState, TabViewEvent } from '../ipc-types/index.js'
 import { SystemConfigKeys } from '#shared/system-config/keys.js'
+import { parseBrowserBarMode, type BrowserBarMode } from '#shared/page/url-utils.js'
 import { dispatch, listen } from '../events.js'
+import type { TlBrowserBar } from './browser_bar.js'
 
 const PIN_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>`
 const SPINNER_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.25"/><path d="M21 12a9 9 0 0 0-9-9"/></svg>`
+const PLUS_SVG = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>`
 const LOADING_INDICATOR_DELAY_MS = 120
+const IS_MAC = navigator.platform.includes('Mac')
 
 function formatTarget(tab: TabData): string {
   const target = tab.target || ''
@@ -34,6 +38,8 @@ export class TlTabs extends HTMLElement {
   private dragOverIndex: number | null = null
   private containerEl!: HTMLDivElement
   tabBarEl!: HTMLDivElement
+  private addTabWrapEl!: HTMLDivElement
+  private browserBarEl!: TlBrowserBar
   private panelContainerEl!: HTMLDivElement
   private emptyStateEl!: HTMLDivElement
   private viewMap: Map<string, HTMLElement> = new Map()
@@ -49,6 +55,8 @@ export class TlTabs extends HTMLElement {
   private eventUnsubs: Array<() => void> = []
   private lastDispatchedSelectedTabId: string | null = null
   private showTabSource: boolean | null = null
+  private browserBarMode: BrowserBarMode = 'full'
+  private configLoadSeq = 0
 
   connectedCallback() {
     this.style.display = 'block'
@@ -67,6 +75,23 @@ export class TlTabs extends HTMLElement {
     this.tabBarEl = document.createElement('div')
     this.tabBarEl.className = 'tab-bar'
 
+    this.addTabWrapEl = document.createElement('div')
+    this.addTabWrapEl.className = 'tab-add-wrap'
+    const addBtn = document.createElement('button')
+    addBtn.type = 'button'
+    addBtn.className = 'tab-add-btn'
+    addBtn.title = `Open tab (${IS_MAC ? '⌘L' : 'Ctrl+L'})`
+    addBtn.setAttribute('aria-label', 'Open tab')
+    addBtn.innerHTML = PLUS_SVG
+    addBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void window.ipc?.commandPalette.show({ screen: 'open-tab', params: { root: true } })
+    })
+    this.addTabWrapEl.appendChild(addBtn)
+    this.tabBarEl.appendChild(this.addTabWrapEl)
+
+    this.browserBarEl = document.createElement('awfy-browser-bar') as TlBrowserBar
+
     this.panelContainerEl = document.createElement('div')
     this.panelContainerEl.className = 'tab-panel-container'
 
@@ -75,6 +100,7 @@ export class TlTabs extends HTMLElement {
     this.emptyStateEl.textContent = 'No open tabs'
 
     this.containerEl.appendChild(this.tabBarEl)
+    this.containerEl.appendChild(this.browserBarEl)
     this.containerEl.appendChild(this.panelContainerEl)
     this.containerEl.appendChild(this.emptyStateEl)
     this.appendChild(this.containerEl)
@@ -95,6 +121,7 @@ export class TlTabs extends HTMLElement {
         } else if (detail.type === 'did-fail-load' && detail.errorCode !== -3) {
           this.clearTabLoading(detail.tabId)
         }
+        this.browserBarEl.handleViewEvent(detail)
       })
 
       // Fetch initial state
@@ -103,17 +130,19 @@ export class TlTabs extends HTMLElement {
       }).catch(err => console.error('[tabs] getTabState failed:', err))
     }
 
-    // Load tab-source config flag and react to changes from anywhere.
+    // Load tab-source & browser-bar config flags and react to changes from anywhere.
     // Three triggers: IPC settingChanged (global config writes),
     // config-db-changed (agent-DB config writes), agent-switched (DB swap).
     void this.loadConfig()
     this.eventUnsubs.push(
       listen('config-db-changed', this.onConfigDbChanged),
       listen('agent-switched', this.onAgentSwitched),
+      listen('focus-url-bar', this.onFocusUrlBar),
+      listen('open-find-bar', this.onOpenFindBar),
     )
     if (ipc) {
       this.unsubscribeSettingChanged = ipc.onSettingChanged(({ key }) => {
-        if (key !== SystemConfigKeys.showTabSource) return
+        if (key !== SystemConfigKeys.showTabSource && key !== SystemConfigKeys.browserBar) return
         void this.loadConfig()
       })
     }
@@ -138,12 +167,20 @@ export class TlTabs extends HTMLElement {
     this.eventUnsubs.length = 0
     this.clearAllLoadingState()
     this.tabItemMap.clear()
-    document.documentElement.classList.remove('tabs-show-source')
+    document.documentElement.classList.remove('tabs-show-source', 'has-browser-bar')
     this.showTabSource = null
   }
 
+  private onFocusUrlBar = () => {
+    this.browserBarEl?.focusUrlInput()
+  }
+
+  private onOpenFindBar = () => {
+    this.browserBarEl?.openFindBar()
+  }
+
   private onConfigDbChanged = ({ key }: { key?: string }) => {
-    if (key && key !== SystemConfigKeys.showTabSource) return
+    if (key && key !== SystemConfigKeys.showTabSource && key !== SystemConfigKeys.browserBar) return
     void this.loadConfig()
   }
 
@@ -154,16 +191,36 @@ export class TlTabs extends HTMLElement {
   private async loadConfig() {
     const ipc = window.ipc
     if (!ipc) return
+    const seq = ++this.configLoadSeq
     try {
-      const value = await ipc.getSetting(SystemConfigKeys.showTabSource)
-      const v = String(value ?? '').toLowerCase()
-      const next = v === '' ? true : !(v === 'false' || v === '0' || v === 'no')
-      if (next === this.showTabSource) return
-      this.showTabSource = next
-      document.documentElement.classList.toggle('tabs-show-source', next)
+      const [showSourceVal, browserBarVal] = await Promise.all([
+        ipc.getSetting(SystemConfigKeys.showTabSource),
+        ipc.getSetting(SystemConfigKeys.browserBar),
+      ])
+      if (seq !== this.configLoadSeq) return
+
+      const v = String(showSourceVal ?? '').toLowerCase()
+      const nextShowSource = v === '' ? true : !(v === 'false' || v === '0' || v === 'no')
+      if (nextShowSource !== this.showTabSource) {
+        this.showTabSource = nextShowSource
+        document.documentElement.classList.toggle('tabs-show-source', nextShowSource)
+      }
+
+      const nextBrowserBarMode = parseBrowserBarMode(browserBarVal)
+      if (nextBrowserBarMode !== this.browserBarMode) {
+        this.browserBarMode = nextBrowserBarMode
+        this.syncBrowserBar()
+      }
     } catch {
       // ignore
     }
+  }
+
+  private syncBrowserBar() {
+    if (!this.browserBarEl) return
+    const selected = this.tabs.find((t) => t.id === this.selectedTabId && !isHeadless(t)) ?? null
+    this.browserBarEl.setState(selected, this.browserBarMode)
+    document.documentElement.classList.toggle('has-browser-bar', this.browserBarEl.isToolbarVisible())
   }
 
   private markTabLoading(tabId: string) {
@@ -390,7 +447,7 @@ export class TlTabs extends HTMLElement {
         this.buildTabItemBody(tabItem, tab)
         this.tabItemMap.set(tab.id, tabItem)
 
-        tabBar.appendChild(tabItem)
+        tabBar.insertBefore(tabItem, this.addTabWrapEl)
       })
     }
 
@@ -411,6 +468,10 @@ export class TlTabs extends HTMLElement {
         this.viewMap.delete(id)
       }
     }
+
+    // Sync browser bar before toggling panel display so <awfy-tab-view>
+    // measures against the final layout immediately when shown.
+    this.syncBrowserBar()
 
     visible.forEach((tab, index) => {
       let panel = this.panelMap.get(tab.id)
@@ -443,7 +504,7 @@ export class TlTabs extends HTMLElement {
         this.viewMap.set(tab.id, viewEl)
       }
 
-      // Sync attributes for view tabs
+      // Sync attributes for view & url tabs
       if (tab.type === 'view') {
         const targetStr = String(tab.target)
         if (viewEl.getAttribute('view-name') !== targetStr) {
@@ -452,6 +513,11 @@ export class TlTabs extends HTMLElement {
         const updatedAtStr = tab.viewUpdatedAt == null ? '' : String(tab.viewUpdatedAt)
         if (viewEl.getAttribute('view-updated-at') !== updatedAtStr) {
           viewEl.setAttribute('view-updated-at', updatedAtStr)
+        }
+      } else if (tab.type === 'url') {
+        const targetStr = String(tab.target)
+        if (viewEl.getAttribute('view-url') !== targetStr) {
+          viewEl.setAttribute('view-url', targetStr)
         }
       }
 
@@ -466,7 +532,6 @@ export class TlTabs extends HTMLElement {
         this.panelContainerEl.insertBefore(panel, panelAtIndex || null)
       }
     })
-
   }
 
   private async showTabContextMenu(e: MouseEvent, tab: TabData) {
@@ -544,6 +609,50 @@ export class TlTabs extends HTMLElement {
         color: var(--color-text4);
         background: var(--color-bg1);
         font-weight: 500;
+      }
+      :root.has-browser-bar .tab-item.active {
+        z-index: 1;
+      }
+
+      /* Whisper-minimal '+' button immediately after the last tab; sticky on overflow */
+      .tab-add-wrap {
+        position: sticky;
+        right: ${isWindows ? '138px' : '0'};
+        z-index: 2;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        padding: 0 4px;
+        margin-bottom: 1px;
+        background: var(--color-bg3);
+      }
+      .tab-add-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        padding: 0;
+        border: none;
+        border-radius: var(--radius-sm);
+        background: transparent;
+        color: var(--color-text2);
+        opacity: 0.62;
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+        transition: opacity var(--transition-fast), color var(--transition-fast), background var(--transition-fast);
+      }
+      .tab-add-btn:hover {
+        opacity: 1;
+        color: var(--color-text4);
+        background: var(--color-item-hover);
+      }
+      .tab-add-btn:active {
+        background: var(--color-item-active);
+      }
+      .tab-add-btn svg {
+        display: block;
       }
 
       .tab-row {

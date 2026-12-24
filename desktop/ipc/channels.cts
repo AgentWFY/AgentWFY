@@ -5,6 +5,7 @@ export const Channels = {
   tabs: {
     updateViewBounds: 'tabs:updateViewBounds',
     showContextMenu: 'tabs:showContextMenu',
+    showBrowserMenu: 'tabs:showBrowserMenu',
     viewEvent: 'tabs:viewEvent',
     stateChanged: 'tabs:stateChanged',
     getState: 'tabs:getState',
@@ -12,6 +13,15 @@ export const Channels = {
     reorderTabs: 'tabs:reorderTabs',
     togglePin: 'tabs:togglePin',
     toggleDevTools: 'tabs:toggleDevTools',
+    navigate: 'tabs:navigate',
+    goBack: 'tabs:goBack',
+    goForward: 'tabs:goForward',
+    stopLoading: 'tabs:stopLoading',
+    zoomIn: 'tabs:zoomIn',
+    zoomOut: 'tabs:zoomOut',
+    zoomReset: 'tabs:zoomReset',
+    findInPage: 'tabs:findInPage',
+    stopFindInPage: 'tabs:stopFindInPage',
     describe: 'tabs:describe',
   },
   pages: {
@@ -98,6 +108,7 @@ export const Channels = {
     page: 'focus:page',
     app: 'focus:app',
     setSidebarOpen: 'focus:setSidebarOpen',
+    setInputActive: 'focus:setInputActive',
   },
   agentSidebar: {
     getInstalled: 'agent-sidebar:getInstalled',

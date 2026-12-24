@@ -68,6 +68,10 @@
     "description": "Show each tab's source (view name, file path, or URL) on a second line under the title (default: true)"
   },
   {
+    "name": "system.browser-bar",
+    "description": "Browser toolbar for URL tabs: full, minimal, or hidden (default: full)"
+  },
+  {
     "name": "system.shortcuts.toggle-command-palette",
     "description": "Shortcut for Command Palette (default: mod+k). Set to 'disabled' to unbind."
   },
@@ -166,6 +170,34 @@
   {
     "name": "system.shortcuts.toggle-dev-tools",
     "description": "Shortcut for Toggle Developer Tools (default: alt+mod+i). Set to 'disabled' to unbind."
+  },
+  {
+    "name": "system.shortcuts.focus-url",
+    "description": "Shortcut for Focus URL / Open Tab (default: mod+l). Set to 'disabled' to unbind."
+  },
+  {
+    "name": "system.shortcuts.browser-back",
+    "description": "Shortcut for Browser Back in URL tabs (default: mod+[). Set to 'disabled' to unbind."
+  },
+  {
+    "name": "system.shortcuts.browser-forward",
+    "description": "Shortcut for Browser Forward in URL tabs (default: mod+]). Set to 'disabled' to unbind."
+  },
+  {
+    "name": "system.shortcuts.find-in-page",
+    "description": "Shortcut for Find in Page in URL tabs (default: mod+f). Set to 'disabled' to unbind."
+  },
+  {
+    "name": "system.shortcuts.zoom-in",
+    "description": "Shortcut for Zoom In in URL tabs (default: mod+=). Set to 'disabled' to unbind."
+  },
+  {
+    "name": "system.shortcuts.zoom-out",
+    "description": "Shortcut for Zoom Out in URL tabs (default: mod+-). Set to 'disabled' to unbind."
+  },
+  {
+    "name": "system.shortcuts.zoom-reset",
+    "description": "Shortcut for Reset Zoom in URL tabs (default: mod+0). Set to 'disabled' to unbind."
   },
   {
     "name": "system.hide-agent-sidebar",

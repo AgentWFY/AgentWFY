@@ -1,4 +1,7 @@
 import type { WebContentsView } from 'electron';
+import { getConfigValue } from '#shared/settings/config.js';
+import { SystemConfigKeys } from '#shared/system-config/keys.js';
+import { parseBrowserBarMode } from '#shared/page/url-utils.js';
 import type { AgentContext } from '../agent-context.js';
 import type { CommandPaletteManager } from '../command-palette/manager.js';
 import type { RendererBridge } from '../renderer-bridge.js';
@@ -151,6 +154,108 @@ export function registerBuiltInActions(registry: ActionRegistry, deps: BuiltInAc
     label: 'Toggle Developer Tools',
     defaultKey: 'alt+mod+i',
     run: () => deps.getRendererView()?.webContents.toggleDevTools(),
+  });
+
+  const isActiveUrlTab = (): boolean => {
+    if (deps.getIsZenMode()) return false;
+    const ctx = requireActive();
+    if (!ctx) return false;
+    const state = ctx.tabViewManager.getState();
+    const selected = state.tabs.find((t) => t.id === state.selectedTabId && !t.headless);
+    return selected?.type === 'url';
+  };
+
+  registry.register({
+    id: 'focus-url',
+    label: 'Focus URL / Open Tab',
+    defaultKey: 'mod+l',
+    canRun: () => !deps.getIsZenMode(),
+    run: () => {
+      if (deps.getIsZenMode()) return;
+      const ctx = requireActive();
+      if (!ctx) return;
+      const state = ctx.tabViewManager.getState();
+      const selected = state.tabs.find((t) => t.id === state.selectedTabId && !t.headless) ?? null;
+      if (selected && selected.type === 'url') {
+        const mode = parseBrowserBarMode(getConfigValue(ctx.cacheRoot, SystemConfigKeys.browserBar));
+        if (mode === 'hidden') {
+          deps.getCommandPalette()?.show({
+            screen: 'go-to-url',
+            params: { tabId: selected.id, url: selected.target ?? '' },
+          });
+          return;
+        }
+        deps.getRendererBridge()?.dispatchRendererWindowEvent('agentwfy:focus-url-bar');
+        return;
+      }
+      deps.getCommandPalette()?.show({ screen: 'open-tab', params: { root: true } });
+    },
+  });
+
+  registry.register({
+    id: 'browser-back',
+    label: 'Browser Back',
+    defaultKey: 'mod+[',
+    canRun: isActiveUrlTab,
+    run: () => {
+      if (!isActiveUrlTab()) return;
+      requireActive()?.tabViewManager.goBackCurrentTab();
+    },
+  });
+
+  registry.register({
+    id: 'browser-forward',
+    label: 'Browser Forward',
+    defaultKey: 'mod+]',
+    canRun: isActiveUrlTab,
+    run: () => {
+      if (!isActiveUrlTab()) return;
+      requireActive()?.tabViewManager.goForwardCurrentTab();
+    },
+  });
+
+  registry.register({
+    id: 'find-in-page',
+    label: 'Find in Page',
+    defaultKey: 'mod+f',
+    canRun: isActiveUrlTab,
+    run: () => {
+      if (!isActiveUrlTab()) return;
+      deps.getRendererBridge()?.dispatchRendererWindowEvent('agentwfy:open-find-bar');
+    },
+  });
+
+  registry.register({
+    id: 'zoom-in',
+    label: 'Zoom In',
+    defaultKey: 'mod+=',
+    canRun: isActiveUrlTab,
+    run: () => {
+      if (!isActiveUrlTab()) return;
+      requireActive()?.tabViewManager.zoomCurrentTab(1);
+    },
+  });
+
+  registry.register({
+    id: 'zoom-out',
+    label: 'Zoom Out',
+    defaultKey: 'mod+-',
+    canRun: isActiveUrlTab,
+    run: () => {
+      if (!isActiveUrlTab()) return;
+      requireActive()?.tabViewManager.zoomCurrentTab(-1);
+    },
+  });
+
+  registry.register({
+    id: 'zoom-reset',
+    label: 'Reset Zoom',
+    defaultKey: 'mod+0',
+    canRun: isActiveUrlTab,
+    run: () => {
+      if (!isActiveUrlTab()) return;
+      requireActive()?.tabViewManager.zoomCurrentTab(0);
+    },
   });
 
   registry.register({

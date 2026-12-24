@@ -326,6 +326,23 @@ class WindowManager {
       this.focusManager.sync();
     });
 
+    // Mouse back/forward buttons (Windows/Linux) and macOS trackpad swipes.
+    window.on('app-command', (_event, cmd) => {
+      if (this.isZenMode) return;
+      const mgr = this.orchestrator.getActiveAgentContext()?.tabViewManager;
+      if (!mgr) return;
+      if (cmd === 'browser-backward') mgr.goBackCurrentTab();
+      else if (cmd === 'browser-forward') mgr.goForwardCurrentTab();
+    });
+
+    window.on('swipe', (_event, direction) => {
+      if (this.isZenMode) return;
+      const mgr = this.orchestrator.getActiveAgentContext()?.tabViewManager;
+      if (!mgr) return;
+      if (direction === 'left') mgr.goBackCurrentTab();
+      else if (direction === 'right') mgr.goForwardCurrentTab();
+    });
+
     if (process.env.AGENTWFY_HEADLESS) {
       window.setSize(1920, 1080);
     } else {
@@ -481,6 +498,7 @@ class WindowManager {
   focusPage(): void { this.focusManager.focusPage(); }
   focusApp(): void { this.focusManager.focusApp(); }
   setSidebarOpen(open: boolean): void { this.focusManager.setSidebarOpen(open); }
+  setInputActive(active: boolean): void { this.focusManager.setInputActive(active); }
 
   // --- Broadcast ---
 

@@ -6,6 +6,19 @@ export type CommandPaletteAction =
     viewUpdatedAt: number | null
   }
   | {
+    type: 'open-url'
+    url: string
+    title?: string
+  }
+  | {
+    type: 'navigate-url'
+    tabId: string
+    url: string
+  }
+  | {
+    type: 'enter-open-tab'
+  }
+  | {
     type: 'toggle-agent-chat'
   }
   | {
@@ -111,7 +124,8 @@ export interface CommandPaletteItem {
   subtitle?: string
   shortcut?: string
   expandable?: boolean
-  group: 'Views' | 'Actions' | 'Tasks' | 'Settings' | 'Backup' | 'Plugins' | 'System' | 'System Views' | 'Plugin Views' | 'Agents' | 'Sessions' | 'Tabs' | 'Pick'
+  typeLabel?: string
+  group: 'Views' | 'Actions' | 'Tasks' | 'Settings' | 'Backup' | 'Plugins' | 'System' | 'System Views' | 'Plugin Views' | 'Agents' | 'Sessions' | 'Tabs' | 'Pick' | 'Recent' | 'URL'
   action: CommandPaletteAction
   settingValue?: string
   settingSource?: string
@@ -140,6 +154,7 @@ export const COMMAND_PALETTE_CHANNEL = {
   LIST_AGENTS: 'app:command-palette:list-agents',
   LIST_SESSIONS: 'app:command-palette:list-sessions',
   LIST_TABS: 'app:command-palette:list-tabs',
+  LIST_OPEN_TAB_ITEMS: 'app:command-palette:list-open-tab-items',
   RESIZE: 'app:command-palette:resize',
   LIST_PICK_ITEMS: 'app:command-palette:list-pick-items',
   RESOLVE_PICK: 'app:command-palette:resolve-pick',
