@@ -29,8 +29,12 @@ export class TlChatInput extends HTMLElement {
   private hintEl!: HTMLSpanElement
   private fileInputEl!: HTMLInputElement
   private attachmentStripEl!: HTMLDivElement
+  private static readonly STOPPING_HINT_DELAY_MS = 300
   private pendingAttachments: PendingAttachment[] = []
   private sending = false
+  private stopping = false
+  private showStoppingLabel = false
+  private stoppingTimer: ReturnType<typeof setTimeout> | null = null
   private status: BackendStatusSnapshot = backendSession.getStatus()
   private providers: ProviderState | null = backendSession.getProviders()
   private live: { isStreaming?: boolean; retryState?: RetryState | null } | null = null
@@ -95,23 +99,38 @@ export class TlChatInput extends HTMLElement {
     })
     this.abortBtn.addEventListener('click', () => {
       const sid = this.getAttribute('session-id')
-      if (!sid || this.abortBtn.disabled) return
-      this.abortBtn.disabled = true
+      if (!sid || this.abortBtn.disabled || this.stopping) return
+      this.stopping = true
+      this.stoppingTimer = setTimeout(() => {
+        this.stoppingTimer = null
+        if (!this.stopping) return
+        this.showStoppingLabel = true
+        this.applyEnabled()
+      }, TlChatInput.STOPPING_HINT_DELAY_MS)
       dispatch('abort-session', { sessionId: sid })
-      // Re-enable on the next live event; if none arrives quickly, this
-      // stays disabled until the user reloads — that's preferable to
-      // racing the abort with a duplicate click.
     })
 
     autoSizeTextarea(this.textareaEl)
 
     this.unsubs.push(
-      listen('status-changed', ({ status }) => { this.status = status; this.applyEnabled() }),
+      listen('status-changed', ({ status }) => {
+        this.status = status
+        if (status.state !== 'connected') this.clearStoppingState()
+        this.applyEnabled()
+      }),
       listen('providers-changed', ({ providers }) => { this.providers = providers; this.applyEnabled() }),
+      listen('error', ({ message }) => {
+        if (message && this.stopping) {
+          this.clearStoppingState()
+          this.applyEnabled()
+        }
+      }),
       listen('session-state', ({ sessionId, live }) => {
         const myId = this.getAttribute('session-id')
         if (myId && sessionId === myId) {
           this.live = live ?? null
+          const hasLive = !!(this.live?.isStreaming || this.live?.retryState)
+          if (!hasLive) this.clearStoppingState()
           this.applyEnabled()
         }
       }),
@@ -121,15 +140,26 @@ export class TlChatInput extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this.clearStoppingState()
     for (const off of this.unsubs) off()
     this.unsubs.length = 0
   }
 
   attributeChangedCallback() {
     if (!this.isConnected) return
+    this.clearStoppingState()
     this.live = null
     this.applyPlaceholder()
     this.applyEnabled()
+  }
+
+  private clearStoppingState() {
+    this.stopping = false
+    this.showStoppingLabel = false
+    if (this.stoppingTimer) {
+      clearTimeout(this.stoppingTimer)
+      this.stoppingTimer = null
+    }
   }
 
   private applyPlaceholder() {
@@ -264,7 +294,8 @@ export class TlChatInput extends HTMLElement {
     this.hintEl.textContent = reason ?? ''
     const hasLive = !!(this.live?.isStreaming || this.live?.retryState)
     this.abortBtn.hidden = !hasLive
-    this.abortBtn.disabled = !(this.status.state === 'connected' && this.getAttribute('session-id') && hasLive)
+    this.abortBtn.textContent = this.showStoppingLabel ? 'Stopping\u2026' : 'Abort'
+    this.abortBtn.disabled = !(this.status.state === 'connected' && this.getAttribute('session-id') && hasLive) || this.showStoppingLabel
   }
 
   private disabledReason(): string | null {

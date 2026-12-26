@@ -210,6 +210,7 @@ export class AgentWFYAgent {
       })
     }
 
+    let instanceRef: AgentWFYAgent | null = null
     const agent = new Agent({
       initialState: {
         systemPrompt,
@@ -220,6 +221,14 @@ export class AgentWFYAgent {
       sessionId,
       rewindPoint,
       lastTurnInterrupted,
+      recoverSession: async (state) => {
+        const restored = await options.restoreProviderSession({ sessionId, systemPrompt }, state)
+        if (instanceRef?.disposed) {
+          restored.dispose()
+          throw new Error('Agent already disposed')
+        }
+        return restored
+      },
     })
 
     const instance = new AgentWFYAgent(
@@ -232,6 +241,7 @@ export class AgentWFYAgent {
       options.restoreProviderSession,
       systemPrompt,
     )
+    instanceRef = instance
 
     if (options.sessionFile) {
       instance.emit({

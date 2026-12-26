@@ -24,6 +24,8 @@ const RETRY_DELAYS = [5_000, 10_000, 20_000, 40_000, 60_000, 120_000, 180_000, 2
 const RETRYABLE_CATEGORIES = new Set<ErrorCategory>(['network', 'rate_limit', 'server'])
 const WATCHDOG_TIMEOUT_MS = 90_000
 const WATCHDOG_CHECK_INTERVAL_MS = 5_000
+const DEFAULT_ABORT_GRACE_MS = 3_000
+const FORCE_ABORT = Symbol('force_abort')
 
 /** Detach a provider state snapshot from the live session.
  *
@@ -43,6 +45,11 @@ interface AgentOptions {
   sessionId?: string
   rewindPoint?: RewindPoint | null
   lastTurnInterrupted?: boolean
+  /** Rebuild a fresh ProviderSession from `state` if the active provider fails
+   *  to exit its stream iterator within the abort grace window. */
+  recoverSession?: (state: unknown) => ProviderSession | Promise<ProviderSession>
+  /** Grace period after `abort()` before escalating a hung provider stream. */
+  abortGraceMs?: number
 }
 
 export class Agent {
@@ -62,9 +69,12 @@ export class Agent {
   private resolveRunningPrompt?: () => void
   private retryAbortController: AbortController | null = null
   private toolAbortController: AbortController | null = null
+  private runAbortController: AbortController | null = null
   private userAbortRequested = false
   private _rewindPoint: RewindPoint | null = null
   private _lastTurnInterrupted = false
+  private readonly recoverSession?: (state: unknown) => ProviderSession | Promise<ProviderSession>
+  private readonly abortGraceMs: number
 
   sessionId?: string
 
@@ -76,6 +86,8 @@ export class Agent {
     this.sessionId = opts.sessionId
     this._rewindPoint = opts.rewindPoint ?? null
     this._lastTurnInterrupted = opts.lastTurnInterrupted ?? false
+    this.recoverSession = opts.recoverSession
+    this.abortGraceMs = opts.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS
   }
 
   get state(): AgentState {
@@ -174,11 +186,17 @@ export class Agent {
   }
 
   abort(): void {
+    if (!this._state.isStreaming) return
     this.userAbortRequested = true
     this.followUpQueue = []
     this.retryAbortController?.abort()
     this.toolAbortController?.abort()
-    this.providerSession.abort()
+    this.runAbortController?.abort()
+    try {
+      this.providerSession.abort()
+    } catch (err) {
+      console.warn('[Agent] provider abort threw:', err)
+    }
   }
 
   /** Skip the retry delay and retry immediately. */
@@ -257,11 +275,17 @@ export class Agent {
     // Tool execution counter (supports parallel tool calls)
     let toolExecutionCount = 0
     let lastEventTime = Date.now()
+    let detached = false
 
     this.toolAbortController = new AbortController()
     const toolSignal = this.toolAbortController.signal
+    this.runAbortController = new AbortController()
+    const runSignal = this.runAbortController.signal
 
     const executeTool = async (call: ToolCall): Promise<ToolResult> => {
+      if (detached || toolSignal.aborted) {
+        return { content: [{ type: 'text', text: 'Execution aborted' }], isError: true }
+      }
       const tool = this._state.tools.find(t => t.name === 'execJs')
       if (!tool) {
         return { content: [{ type: 'text', text: 'execJs tool not available' }], isError: true }
@@ -278,27 +302,31 @@ export class Agent {
           return c
         }) as (TextContent | FileContent)[]
 
-        // Insert result right after its matching exec_js block to preserve order
-        const resultBlock: Block = { type: 'exec_js_result', id: call.id, content: contextContent, isError: false }
-        const callIdx = streamingBlocks.findIndex(b => b.type === 'exec_js' && b.id === call.id)
-        if (callIdx !== -1) {
-          streamingBlocks.splice(callIdx + 1, 0, resultBlock)
-        } else {
-          streamingBlocks.push(resultBlock)
+        if (!detached) {
+          // Insert result right after its matching exec_js block to preserve order
+          const resultBlock: Block = { type: 'exec_js_result', id: call.id, content: contextContent, isError: false }
+          const callIdx = streamingBlocks.findIndex(b => b.type === 'exec_js' && b.id === call.id)
+          if (callIdx !== -1) {
+            streamingBlocks.splice(callIdx + 1, 0, resultBlock)
+          } else {
+            streamingBlocks.push(resultBlock)
+          }
+          this.emit({ type: 'stream_update' })
         }
-        this.emit({ type: 'stream_update' })
 
         return { content: contextContent, isError: false }
       } catch (err) {
         const errorText = err instanceof Error ? err.message : String(err)
-        const resultBlock: Block = { type: 'exec_js_result', id: call.id, content: [{ type: 'text', text: errorText }], isError: true }
-        const callIdx = streamingBlocks.findIndex(b => b.type === 'exec_js' && b.id === call.id)
-        if (callIdx !== -1) {
-          streamingBlocks.splice(callIdx + 1, 0, resultBlock)
-        } else {
-          streamingBlocks.push(resultBlock)
+        if (!detached) {
+          const resultBlock: Block = { type: 'exec_js_result', id: call.id, content: [{ type: 'text', text: errorText }], isError: true }
+          const callIdx = streamingBlocks.findIndex(b => b.type === 'exec_js' && b.id === call.id)
+          if (callIdx !== -1) {
+            streamingBlocks.splice(callIdx + 1, 0, resultBlock)
+          } else {
+            streamingBlocks.push(resultBlock)
+          }
+          this.emit({ type: 'stream_update' })
         }
-        this.emit({ type: 'stream_update' })
         return { content: [{ type: 'text', text: errorText }], isError: true }
       } finally {
         toolExecutionCount--
@@ -335,6 +363,11 @@ export class Agent {
 
         // Retry loop
         for (let attempt = 0; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+          if (this.userAbortRequested) {
+            this.finalizeUserAbort()
+            break
+          }
+
           // Watchdog: check elapsed time via interval instead of resetting timers per event
           lastEventTime = Date.now()
           const watchdog = setInterval(() => {
@@ -344,10 +377,16 @@ export class Agent {
             }
           }, WATCHDOG_CHECK_INTERVAL_MS)
 
+          // Safety net: if a provider does not exit its stream iterator within
+          // `abortGraceMs` of `abort()`, detach and recover a fresh session so
+          // the UI and session cannot stay wedged indefinitely.
+          const forceAbort = this.createAbortGracePromise(runSignal)
+
           try {
             const iterable = attempt === 0 && currentInput
               ? session.stream(currentInput, executeTool, providerOptions)
               : session.retry(executeTool)
+            const iterator = iterable[Symbol.asyncIterator]()
 
             streamingBlocks = []
             this._state.streamingMessage = { role: 'assistant', blocks: streamingBlocks, timestamp: Date.now() }
@@ -355,7 +394,20 @@ export class Agent {
             // Clear retry state silently on first event (will be picked up by next snapshot)
             let retryCleared = !this._state.retryState
 
-            for await (const event of iterable) {
+            while (true) {
+              const nextPromise = iterator.next()
+              const step = await Promise.race([nextPromise, forceAbort.promise])
+
+              if (step === FORCE_ABORT) {
+                detached = true
+                // Prevent an unhandled rejection if the abandoned iterator fails later.
+                nextPromise.catch(() => {})
+                break
+              }
+
+              if (step.done) break
+              const event = step.value
+
               lastEventTime = Date.now()
               this._state.stalledSince = null
               if (!retryCleared) {
@@ -403,9 +455,16 @@ export class Agent {
               }
             }
 
-            // Iterator completed — stream succeeded
+            // Iterator completed — or we detached after the abort grace period
             clearInterval(watchdog)
+            forceAbort.cancel()
             this._state.streamingMessage = null
+
+            if (detached) {
+              await this.recoverHungSession(session)
+              this.finalizeUserAbort()
+              break
+            }
 
             // Provider is the source of truth for committed display messages
             this._state.messages = session.getDisplayMessages()
@@ -417,6 +476,7 @@ export class Agent {
 
           } catch (err) {
             clearInterval(watchdog)
+            forceAbort.cancel()
             this._state.streamingMessage = null
 
             if (this.userAbortRequested) {
@@ -480,6 +540,9 @@ export class Agent {
           }
         }
 
+        // Never drain follow-ups after a user abort or forced recovery
+        if (this.userAbortRequested || detached) break
+
         // Check for queued follow-up messages
         const nextFollowUp = this.followUpQueue.shift()
         if (!nextFollowUp) break
@@ -499,11 +562,92 @@ export class Agent {
       this._state.stalledSince = null
       this._lastTurnInterrupted = !turnCompleted
       this.toolAbortController = null
+      this.runAbortController = null
       this.userAbortRequested = false
       this.emit({ type: 'agent_idle' })
       this.resolveRunningPrompt?.()
       this.runningPrompt = undefined
       this.resolveRunningPrompt = undefined
+    }
+  }
+
+  /** Returns a promise that resolves to `FORCE_ABORT` `abortGraceMs` after
+   *  `signal` aborts, plus a `cancel()` handle to clear listeners and timers. */
+  private createAbortGracePromise(signal: AbortSignal): {
+    promise: Promise<typeof FORCE_ABORT>
+    cancel: () => void
+  } {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let onAbort: (() => void) | null = null
+
+    const promise = new Promise<typeof FORCE_ABORT>((resolve) => {
+      const arm = () => {
+        if (timer !== null) return
+        timer = setTimeout(() => {
+          timer = null
+          resolve(FORCE_ABORT)
+        }, this.abortGraceMs)
+      }
+      if (signal.aborted) {
+        arm()
+        return
+      }
+      onAbort = arm
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+
+    const cancel = () => {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort)
+        onAbort = null
+      }
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+
+    return { promise, cancel }
+  }
+
+  /** Tear down a provider session that did not exit after `abort()` and replace
+   *  it via `recoverSession` so future turns never race with the abandoned run. */
+  private async recoverHungSession(hungSession: ProviderSession): Promise<void> {
+    let stateSnapshot: unknown = null
+    let hasSnapshot = false
+    try {
+      stateSnapshot = snapshotProviderState(hungSession.getState())
+      hasSnapshot = true
+    } catch (err) {
+      console.warn('[Agent] failed to snapshot hung provider session before dispose:', err)
+    }
+
+    if (!hasSnapshot && this._rewindPoint) {
+      try {
+        stateSnapshot = snapshotProviderState(this._rewindPoint.providerState)
+        hasSnapshot = true
+      } catch {
+        // leave null
+      }
+    }
+
+    try {
+      hungSession.dispose()
+    } catch (err) {
+      console.warn('[Agent] error disposing hung provider session:', err)
+    }
+
+    if (!this.recoverSession) return
+
+    try {
+      const replacement = await this.recoverSession(hasSnapshot ? stateSnapshot : null)
+      if (this.providerSession === hungSession) {
+        this.providerSession = replacement
+      } else {
+        replacement.dispose()
+      }
+    } catch (err) {
+      console.error('[Agent] failed to restore replacement provider session after hung abort:', err)
     }
   }
 

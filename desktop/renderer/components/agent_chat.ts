@@ -903,7 +903,11 @@ const STYLES = `
     border-radius: 5px;
     cursor: pointer;
   }
-  .composer-stop:hover { background: var(--color-item-hover); }
+  .composer-stop:hover:not(:disabled) { background: var(--color-item-hover); }
+  .composer-stop:disabled {
+    opacity: 0.65;
+    cursor: default;
+  }
   .composer-stop-sq {
     width: 7px;
     height: 7px;
@@ -1080,9 +1084,15 @@ export class TlAgentChat extends HTMLElement {
   private _lastStreamingText: string | null = null
   private _lastStreamEventTime: number = 0
   private _updateMessagesPending: number | null = null
+  private static readonly STOPPING_HINT_DELAY_MS = 300
   private _notifyBtn: HTMLElement | null = null
   private _settingsBtn: HTMLElement | null = null
-  private _stopBtn: HTMLElement | null = null
+  private _stopBtn: HTMLButtonElement | null = null
+  private _stopBtnLabel: HTMLSpanElement | null = null
+  private _stopping = false
+  private _showStoppingLabel = false
+  private _stoppingTimer: ReturnType<typeof setTimeout> | null = null
+  private _stopToken = 0
   private _statusEl: HTMLElement | null = null
   private _statusProviderEl: HTMLElement | null = null
   private _statusStatsEl: HTMLElement | null = null
@@ -1183,6 +1193,7 @@ export class TlAgentChat extends HTMLElement {
     // their parked positions; the active-session event already restored one.
     this.closeToolPopup()
     this._tracePanelEl?.close()
+    this.resetStoppingState()
     this.error = null
     this._currentAgentId = newAgentId
   }
@@ -1346,7 +1357,7 @@ export class TlAgentChat extends HTMLElement {
         if (!target) return
         const action = target.dataset.action
         if (action === 'retry-now') agentSession.retryNow()
-        else if (action === 'stop-retry') agentSession.abort()
+        else if (action === 'stop-retry') void this.handleStop()
       }
     }
 
@@ -1514,6 +1525,7 @@ export class TlAgentChat extends HTMLElement {
     }
     this._currentSessionId = newSessionId
     this._tracePanelEl?.close()
+    this.resetStoppingState()
     this.cancelScrollSettle()
 
     const cached = newSessionId ? this._sessionScrollCache.get(newSessionId) : null
@@ -1726,6 +1738,8 @@ export class TlAgentChat extends HTMLElement {
     this._notifyBtn = null
     this._settingsBtn = null
     this._stopBtn = null
+    this._stopBtnLabel = null
+    this.resetStoppingState()
     this._msgActionsEl = null
     this._msgActionsHost = null
     this._stoppedBannerEl = null
@@ -1928,10 +1942,11 @@ export class TlAgentChat extends HTMLElement {
     this._stopBtn.className = 'composer-stop'
     this._stopBtn.title = 'Stop generation'
     this._stopBtn.innerHTML = '<span class="composer-stop-sq"></span><span>Stop</span>'
+    this._stopBtnLabel = this._stopBtn.querySelector('span:last-child')
     this._stopBtn.style.display = 'none'
     this._stopBtn.addEventListener('mousedown', (e) => {
       e.preventDefault()
-      this.handleStop()
+      void this.handleStop()
     })
     bar.appendChild(this._stopBtn)
 
@@ -2100,12 +2115,40 @@ export class TlAgentChat extends HTMLElement {
     }
   }
 
+  private resetStoppingState() {
+    this._stopToken++
+    this._stopping = false
+    this._showStoppingLabel = false
+    if (this._stoppingTimer) {
+      clearTimeout(this._stoppingTimer)
+      this._stoppingTimer = null
+    }
+    this.updateStopBtn()
+  }
+
   private async handleStop() {
+    if (this._stopping) return
+    this._stopping = true
+    const token = ++this._stopToken
+    // Only show "Stopping…" if the abort takes long enough to be noticeable,
+    // avoiding unreadable label flicker on fast stops.
+    this._stoppingTimer = setTimeout(() => {
+      this._stoppingTimer = null
+      if (token !== this._stopToken || !this._stopping) return
+      this._showStoppingLabel = true
+      this.updateStopBtn()
+    }, TlAgentChat.STOPPING_HINT_DELAY_MS)
+
     try {
       await agentSession.abort()
     } catch (e) {
+      if (token !== this._stopToken) return
       this.error = e instanceof Error ? e.message : String(e)
       this.updateErrorBanner()
+    } finally {
+      if (token === this._stopToken) {
+        this.resetStoppingState()
+      }
     }
   }
 
@@ -2322,7 +2365,19 @@ export class TlAgentChat extends HTMLElement {
   private updateStopBtn() {
     if (!this._stopBtn) return
     const s = agentSession.state
+    if (!s.isStreaming && this._stopping) {
+      this._stopping = false
+      this._showStoppingLabel = false
+      if (this._stoppingTimer) {
+        clearTimeout(this._stoppingTimer)
+        this._stoppingTimer = null
+      }
+    }
     this._stopBtn.style.display = s.isStreaming ? '' : 'none'
+    this._stopBtn.disabled = this._showStoppingLabel
+    if (this._stopBtnLabel) {
+      this._stopBtnLabel.textContent = this._showStoppingLabel ? 'Stopping\u2026' : 'Stop'
+    }
   }
 
   /** Render the pending follow-up queue above the composer. Rebuilds only when
