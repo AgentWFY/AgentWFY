@@ -1,4 +1,4 @@
-import { BaseWindow, BrowserWindow, clipboard, Menu, nativeTheme, shell, WebContents, WebContentsView, type IpcMainInvokeEvent, type MenuItemConstructorOptions, type Rectangle } from 'electron';
+import { BaseWindow, BrowserWindow, clipboard, dialog, Menu, nativeTheme, shell, WebContents, WebContentsView, type IpcMainInvokeEvent, type MenuItemConstructorOptions, type Rectangle } from 'electron';
 import crypto from 'crypto';
 import path from 'path';
 import { getViewByName } from '#shared/db/views.js';
@@ -7,6 +7,12 @@ import { BROWSER_BAR_HEIGHT, displayHostForTitle, normalizeUserUrl, parseBrowser
 import { getConfigValue } from '#shared/settings/config.js';
 import { SYSTEM_PREFIX, PLUGIN_PREFIX, SystemConfigKeys } from '#shared/system-config/keys.js';
 import { agentHostname } from './protocol/agent-hostname.js';
+import {
+  clearAgentBrowserData,
+  clearSiteBrowserData,
+  parseClearableSite,
+  type ClearableSite,
+} from './agent-browser-sessions.js';
 import { Channels } from './ipc/channels.cjs';
 import type { SendToRenderer } from './ipc/schema.js';
 import {
@@ -191,6 +197,7 @@ interface TabViewManagerDeps {
 
 export class TabViewManager {
   private readonly tabViewsByTabId = new Map<string, TabViewState>();
+  private readonly popupWindows = new Set<BrowserWindow>();
   private readonly hibernateTimers = new Map<string, NodeJS.Timeout>();
   private readonly wakePaintPromises = new Map<string, Promise<void>>();
   private readonly lastFindQueryByTabId = new Map<string, string>();
@@ -409,6 +416,8 @@ export class TabViewManager {
       state.loading = false;
       this.deps.sendToRenderer(Channels.tabs.viewEvent, { tabId, type: 'did-stop-loading' });
       if (options?.tabType === 'url') {
+        // Flush DOMStorage (localStorage) after navigations settle so SPA auth tokens survive abrupt exits.
+        try { this.deps.webSession.flushStorageData(); } catch {}
         this.pushStateToRenderer();
       }
     });
@@ -501,8 +510,8 @@ export class TabViewManager {
       });
 
       wc.setWindowOpenHandler(({ url, disposition, features }) => {
-        const isPopupFeatures = /\b(width|height)\s*=/i.test(features || '');
-        if (!url || url === 'about:blank' || isPopupFeatures) {
+        const isPopupFeatures = /\b(width|height)\s*=|\bpopup(?:\s*=\s*(?:1|yes|true))?(?!\s*=)/i.test(features || '');
+        if (!url || url === 'about:blank' || disposition === 'new-window' || isPopupFeatures) {
           return {
             action: 'allow',
             overrideBrowserWindowOptions: {
@@ -539,6 +548,10 @@ export class TabViewManager {
           console.warn('[tabs] failed to open new URL tab from link:', err);
         });
         return { action: 'deny' };
+      });
+
+      wc.on('did-create-window', (childWin) => {
+        this.trackPopupWindow(childWin);
       });
     }
 
@@ -863,7 +876,12 @@ export class TabViewManager {
     this.lastFindQueryByTabId.delete(tabId);
     this.cleanupDebuggerForTab(tabId);
 
+    const isUrlTab = this.tabById(tabId)?.type === 'url';
     this.tabViewsByTabId.delete(tabId);
+
+    if (isUrlTab) {
+      try { this.deps.webSession.flushStorageData(); } catch {}
+    }
 
     if (state.headlessWindow) {
       if (!state.headlessWindow.isDestroyed()) {
@@ -886,7 +904,29 @@ export class TabViewManager {
     }
   }
 
+  private trackPopupWindow(childWin: BrowserWindow): void {
+    if (childWin.isDestroyed()) return;
+    this.popupWindows.add(childWin);
+    childWin.webContents.on('did-create-window', (grandchild) => {
+      this.trackPopupWindow(grandchild);
+    });
+    childWin.once('closed', () => {
+      this.popupWindows.delete(childWin);
+      try { this.deps.webSession.flushStorageData(); } catch {}
+    });
+  }
+
+  private closeAllPopupWindows(): void {
+    for (const win of Array.from(this.popupWindows)) {
+      this.popupWindows.delete(win);
+      if (!win.isDestroyed()) {
+        win.close();
+      }
+    }
+  }
+
   destroyAllTabViews(): void {
+    this.closeAllPopupWindows();
     const hadHeadless = Array.from(this.tabViewsByTabId.values()).some((s) => s.headless);
     const tabIds = Array.from(this.tabViewsByTabId.keys());
     for (const tabId of tabIds) {
@@ -1683,6 +1723,78 @@ export class TabViewManager {
     });
   }
 
+  // --- Browser data clearing (per-site & per-agent) ---
+
+  async confirmAndClearSiteData(tabId: string, site: ClearableSite): Promise<boolean> {
+    const ownerWindow = this.deps.getMainWindow();
+    const msgOptions: Electron.MessageBoxOptions = {
+      type: 'warning',
+      title: 'Clear Site Data',
+      message: `Clear site data for ${site.host}?`,
+      detail: 'This will sign you out and remove cookies, local storage, and cached data for this site in this agent. Other sites and other agents will not be affected.',
+      buttons: ['Cancel', 'Clear Site Data'],
+      defaultId: 0,
+      cancelId: 0,
+    };
+    try {
+      const { response } = ownerWindow && !ownerWindow.isDestroyed()
+        ? await dialog.showMessageBox(ownerWindow, msgOptions)
+        : await dialog.showMessageBox(msgOptions);
+      if (response !== 1) return false;
+
+      await clearSiteBrowserData(this.deps.webSession, site.origin);
+
+      const tabsToReload = new Set<string>();
+      if (this.resolveClientUrlTab(tabId)) tabsToReload.add(tabId);
+      for (const tab of this.presenter.getState().tabs) {
+        if (tab.headless || tab.type !== 'url') continue;
+        const tabState = this.tabViewsByTabId.get(tab.id);
+        if (!tabState || tabState.webContents.isDestroyed()) continue;
+        const tabSite = parseClearableSite(tabState.webContents.getURL()) ?? parseClearableSite(tab.target ?? '');
+        if (tabSite?.origin === site.origin) {
+          tabsToReload.add(tab.id);
+        }
+      }
+      for (const id of tabsToReload) {
+        void this.reloadTabHandler({ tabId: id }).catch(() => {});
+      }
+      return true;
+    } finally {
+      this.deps.syncFocus();
+    }
+  }
+
+  async confirmAndClearAgentBrowserData(): Promise<boolean> {
+    const ownerWindow = this.deps.getMainWindow();
+    const agentName = path.basename(this.deps.agentId) || 'this agent';
+    const msgOptions: Electron.MessageBoxOptions = {
+      type: 'warning',
+      title: 'Clear Browser Data',
+      message: `Clear all browser data for "${agentName}"?`,
+      detail: 'This will sign you out of all websites and remove cookies, local storage, and cached data for this agent. Other agents will not be affected.',
+      buttons: ['Cancel', 'Clear Browser Data'],
+      defaultId: 0,
+      cancelId: 0,
+    };
+    try {
+      const { response } = ownerWindow && !ownerWindow.isDestroyed()
+        ? await dialog.showMessageBox(ownerWindow, msgOptions)
+        : await dialog.showMessageBox(msgOptions);
+      if (response !== 1) return false;
+
+      this.closeAllPopupWindows();
+      await clearAgentBrowserData(this.deps.webSession);
+
+      for (const tab of this.presenter.getState().tabs) {
+        if (tab.headless || tab.type !== 'url') continue;
+        void this.reloadTabHandler({ tabId: tab.id }).catch(() => {});
+      }
+      return true;
+    } finally {
+      this.deps.syncFocus();
+    }
+  }
+
   // --- Context menus ---
 
   showNativeBrowserMenu(
@@ -1700,6 +1812,8 @@ export class TabViewManager {
     if (!resolved) return Promise.resolve(null);
 
     const zoomPct = Math.round(resolved.state.webContents.getZoomFactor() * 100);
+    const siteTarget = parseClearableSite(resolved.state.webContents.getURL())
+      ?? parseClearableSite(resolved.tab.target ?? '');
     let selectedAction: BrowserMenuAction = null;
 
     const template: MenuItemConstructorOptions[] = [
@@ -1738,6 +1852,25 @@ export class TabViewManager {
         click: () => {
           selectedAction = 'toggle-devtools';
           this.toggleDevTools(tabId);
+        },
+      },
+      { type: 'separator' },
+      ...(siteTarget ? [{
+        label: `Clear Site Data (${siteTarget.host})…`,
+        click: () => {
+          selectedAction = 'clear-site-data';
+          void this.confirmAndClearSiteData(tabId, siteTarget).catch((err) => {
+            console.error('[tabs] clearSiteData failed:', err);
+          });
+        },
+      }] : []),
+      {
+        label: 'Clear Agent Browser Data…',
+        click: () => {
+          selectedAction = 'clear-browser-data';
+          void this.confirmAndClearAgentBrowserData().catch((err) => {
+            console.error('[tabs] clearAgentBrowserData failed:', err);
+          });
         },
       },
     ];

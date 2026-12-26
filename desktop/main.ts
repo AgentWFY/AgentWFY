@@ -36,6 +36,7 @@ import { startGlobalConfigWatcher, stopGlobalConfigWatcher, onGlobalConfigChange
 import { SystemConfigKeys } from '#shared/system-config/keys.js';
 import { isShortcutKey } from './shortcuts/task-actions.js';
 import { getAgentMeta } from './agent-meta.js';
+import { cleanupPendingDeletedPartitions } from './agent-browser-sessions.js';
 import path from 'path';
 import fs from 'fs';
 import { execFile } from 'child_process';
@@ -268,6 +269,7 @@ registerTraceHandlers((e) => windowManager.getBackendForSender(e.sender.id));
 
 registerAppHandlers({
   devRebuild,
+  flushBeforeExit,
   getActiveAgentId: () => windowManager.getActiveAgentId(),
   getActiveHttpApiPort: () => windowManager.getActiveHttpApiPort(),
   getActiveCacheRoot: () => windowManager.getActiveCacheRoot(),
@@ -370,7 +372,9 @@ function buildAndSetMenu() {
           label: 'Restart App',
           accelerator: 'CmdOrCtrl+Shift+Alt+R',
           click: () => {
-            devRebuild().then(() => app.exit(100));
+            void devRebuild()
+              .then(() => flushBeforeExit())
+              .then(() => app.exit(100));
           },
         },
         { type: 'separator' },
@@ -511,6 +515,15 @@ app.on('ready', async () => {
   startFileWatcher();
   startGlobalConfigWatcher();
 
+  // Reclaim any partition directories retired while open in a previous run
+  // before any agent session opens them.
+  const cliAgentPath = getAgentPathFromArgs();
+  const liveIdsForCleanup = [
+    ...getPersistedAgentIds(),
+    ...(cliAgentPath ? [path.resolve(cliAgentPath)] : []),
+  ];
+  cleanupPendingDeletedPartitions(liveIdsForCleanup);
+
   buildAndSetMenu();
 
   protocol.handle('app', (request) => {
@@ -549,17 +562,24 @@ function doQuitCleanup() {
   windowManager.destroyAll();
 }
 
-// Drain buffered trace writes before the sync cleanup — disposeDesktopRuntime
-// fires its own flush but doesn't await it, so without this the last few trace
-// records (the ones most useful for post-mortem debugging) can be lost on exit.
+// Drain buffered trace writes and flush persistent Chromium cookies +
+// DOMStorage before exit/cleanup. Both `before-quit` and `app.exit(...)`
+// paths call this so recent logins are never lost on quick restarts.
+async function flushBeforeExit(): Promise<void> {
+  await Promise.allSettled([
+    flushDesktopTraceWriters().catch((err) => {
+      console.error('[quit] trace flush failed:', err);
+    }),
+    windowManager.flushAllBrowserSessions().catch((err) => {
+      console.error('[quit] browser session flush failed:', err);
+    }),
+  ]);
+}
+
 async function flushThenCleanup() {
   if (flushInProgress) return;
   flushInProgress = true;
-  try {
-    await flushDesktopTraceWriters();
-  } catch (err) {
-    console.error('[quit] trace flush failed:', err);
-  }
+  await flushBeforeExit();
   flushComplete = true;
   doQuitCleanup();
   app.quit();

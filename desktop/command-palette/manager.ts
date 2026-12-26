@@ -594,6 +594,13 @@ export class CommandPaletteManager {
         action: { type: 'restore-agent-db' },
       },
       {
+        id: 'agent:clear-browser-data',
+        title: 'Clear Browser Data',
+        subtitle: 'Clear cookies, logins, and cache for this agent',
+        group: 'Actions',
+        action: { type: 'clear-browser-data' },
+      },
+      {
         id: 'action:run-task',
         title: 'Run Task',
         expandable: true,
@@ -1319,6 +1326,12 @@ export class CommandPaletteManager {
         return;
       }
 
+
+      case 'clear-browser-data': {
+        this.hide({ focusMain: true });
+        await this.deps.getTabViewManager().confirmAndClearAgentBrowserData();
+        return;
+      }
 
       case 'backup-agent-db': {
         const result = await this.requireBackend().backup.create();

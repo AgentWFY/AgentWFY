@@ -9,6 +9,7 @@ import { Channels } from './channels.cjs';
 
 interface AppHandlerDeps {
   devRebuild: () => Promise<void>;
+  flushBeforeExit: () => Promise<void>;
   getActiveAgentId: () => string | null;
   getActiveHttpApiPort: () => number | null;
   getActiveCacheRoot: () => string | null;
@@ -19,10 +20,12 @@ interface AppHandlerDeps {
 export function registerAppHandlers(deps: AppHandlerDeps): void {
   ipcMain.handle(Channels.app.restart, async () => {
     await deps.devRebuild();
+    await deps.flushBeforeExit();
     app.exit(100); // exit 100 = start.mjs respawns
   });
 
-  ipcMain.handle(Channels.app.stop, () => {
+  ipcMain.handle(Channels.app.stop, async () => {
+    await deps.flushBeforeExit();
     app.exit(0);
   });
 

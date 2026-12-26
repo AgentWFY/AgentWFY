@@ -537,6 +537,10 @@ class WindowManager {
     this.confirmation?.destroy();
   }
 
+  flushAllBrowserSessions(): Promise<void> {
+    return this.factory.flushAllBrowserSessions();
+  }
+
   // --- Shortcut action dispatch ---
 
   handleShortcutAction(action: string): void {

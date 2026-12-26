@@ -7,6 +7,7 @@ import type { AgentDbChange } from '#shared/db/sqlite.js';
 import { setupAgentChatPump } from './ipc/agent-sessions.js';
 import { storeSet } from './ipc/store.js';
 import { getAgentMeta, getRemoteAgentCacheRoot, removeAgentMeta } from './agent-meta.js';
+import { resolveAgentPartitions } from './agent-browser-sessions.js';
 import { SidebarPanelState, type SidebarPanel } from './sidebar-panel-state.js';
 import { isDefaultAgentPath } from './agent-manager.js';
 import { scheduleBackup, rescheduleBackupForAgent } from '#shared/backup-scheduler.js';
@@ -295,18 +296,27 @@ export class AgentOrchestrator {
 
     const wasActive = this.activeAgentId === agentId;
 
-    // Capture the remote cache root before clearing meta — once meta is gone
-    // we can't reconstruct the path, and the dir won't be deleted by anything
-    // else (isDefaultAgentPath is false for remote agents).
+    // Capture the remote cache root and browser partition identity before
+    // clearing meta or removing the directory — once meta/dir is gone we
+    // can't reconstruct the canonical path or remote identity.
     const meta = getAgentMeta(agentId);
     const remoteCacheRoot = meta.backend === 'remote' && meta.remoteConfig
       ? getRemoteAgentCacheRoot(agentId, meta.remoteConfig)
+      : null;
+    const isDefaultAgent = isDefaultAgentPath(agentId);
+    // Default agents (deleted from userData/agents/) and remote agents (deleted
+    // from userData/remote-agents/) are permanently removed, so purge their
+    // browser cookies/storage too (preventing leaks when a Default Agent slot
+    // or remote label is reused). Local directory agents stay on disk, so keep
+    // their browser sessions intact in case the user re-adds the folder later.
+    const partitionsToPurge = (isDefaultAgent || meta.backend === 'remote')
+      ? resolveAgentPartitions(agentId, meta)
       : null;
 
     // Remove from persisted list
     this.persistedAgentIds = this.persistedAgentIds.filter(p => p !== agentId);
 
-    // Destroy context if initialized
+    // Destroy context if initialized (closes all tabs/popups before purge)
     if (this.agentContexts.has(agentId)) {
       this.destroyAgentContext(agentId);
     }
@@ -317,8 +327,14 @@ export class AgentOrchestrator {
     removeAgentMeta(agentId);
     this.sidebarPanelState.remove(agentId);
 
+    if (partitionsToPurge) {
+      await this.deps.factory.purgeAgentBrowserSessions(partitionsToPurge).catch((err) => {
+        console.warn('[agent] Failed to purge browser sessions:', err);
+      });
+    }
+
     // Delete directory on disk for default agents living in userData
-    if (isDefaultAgentPath(agentId)) {
+    if (isDefaultAgent) {
       fs.rm(agentId, { recursive: true, force: true }, () => {});
     }
 

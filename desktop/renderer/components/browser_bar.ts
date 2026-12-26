@@ -429,7 +429,14 @@ export class TlBrowserBar extends HTMLElement {
         y: Math.round(rect.bottom + 2),
         tabId: this.tab.id,
       }).then((action) => {
-        if (action !== 'find-in-page' && action !== 'toggle-devtools' && !this.isEditingUrl && !this.findOpen) {
+        if (
+          action !== 'find-in-page'
+          && action !== 'toggle-devtools'
+          && action !== 'clear-site-data'
+          && action !== 'clear-browser-data'
+          && !this.isEditingUrl
+          && !this.findOpen
+        ) {
           void window.ipc?.focus.page()
         }
       }).catch(() => null)

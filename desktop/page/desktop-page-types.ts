@@ -117,4 +117,6 @@ export type BrowserMenuAction =
   | 'zoom-reset'
   | 'find-in-page'
   | 'toggle-devtools'
+  | 'clear-site-data'
+  | 'clear-browser-data'
   | null;

@@ -76,6 +76,9 @@ export type CommandPaletteAction =
     type: 'restore-agent-db'
   }
   | {
+    type: 'clear-browser-data'
+  }
+  | {
     type: 'enter-tasks'
   }
   | {
