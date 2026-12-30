@@ -9,7 +9,7 @@
 // (WebSocket proxy, environment-neutral) implement this interface. The wire
 // protocol used by RemoteBackend lives in ./protocol.ts.
 
-import type { DisplayMessage, ProviderInfo } from '../agent/provider_types.js'
+import type { DisplayMessage, ProviderInfo, UserInput } from '../agent/provider_types.js'
 import type { FileContent, SessionLivePatch } from '../agent/types.js'
 import type { TraceEvent } from '../runtime/trace_types.js'
 import type {
@@ -94,10 +94,10 @@ export interface SessionsApi {
   get(req: { sessionId: string }): Promise<SessionState | null>
   spawn(req: SpawnSessionRequest): Promise<SessionHandle>
   send(req: { sessionId: string; text: string; files?: FileContent[] }): Promise<void>
-  abort(req: { sessionId: string }): Promise<void>
+  abort(req: { sessionId: string }): Promise<UserInput[]>
   remove(req: { sessionId: string }): Promise<void>
-  /** Drop a not-yet-started queued follow-up from a session by its index. */
-  removeQueued(req: { sessionId: string; index: number }): Promise<void>
+  /** Drop a not-yet-started queued message from a session by its index and return it. */
+  removeQueued(req: { sessionId: string; index: number }): Promise<UserInput | null>
   /** Resume an unfinished turn without adding a user message. */
   continueTurn(req: { sessionId: string }): Promise<void>
   /** Roll back to just before the last user message, then optionally send it

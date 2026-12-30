@@ -83,6 +83,11 @@ export class ProviderError extends Error {
 export interface ProviderSession {
   stream(input: UserInput, executeTool: ToolExecutor, providerOptions?: Record<string, unknown>): AsyncIterable<StreamEvent>
   retry(executeTool: ToolExecutor): AsyncIterable<StreamEvent>
+  /** Optional: commit a new user message into an in-flight turn. Called by
+   *  Agent at a safe committed boundary (right after `yield { type: 'state_changed' }`).
+   *  Providers that don't implement this receive queued messages on the next
+   *  `stream()` call once the current turn finishes. */
+  steer?(input: UserInput): void
   abort(): void
   getDisplayMessages(): DisplayMessage[]
   getState(): unknown

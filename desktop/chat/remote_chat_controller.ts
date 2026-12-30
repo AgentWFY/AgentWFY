@@ -22,6 +22,7 @@ import type {
   SessionListItem,
 } from '#shared/agent/chat_controller.js'
 import type { AgentSnapshot, FileContent } from '#shared/agent/types.js'
+import type { UserInput } from '#shared/agent/provider_types.js'
 
 export class RemoteChatController implements AgentChatController {
   private displayedSessionId: string | null = null
@@ -141,11 +142,12 @@ export class RemoteChatController implements AgentChatController {
     await this.setDisplayedSessionId(sessionId)
   }
 
-  async abort(): Promise<void> {
+  async abort(): Promise<UserInput[]> {
     const current = this.displayedSessionId
-    if (!current) return
-    await this.backend.sessions.abort({ sessionId: current })
+    if (!current) return []
+    const unsent = await this.backend.sessions.abort({ sessionId: current })
     this.notifyChange()
+    return unsent
   }
 
   async closeSession(): Promise<void> {
@@ -171,11 +173,12 @@ export class RemoteChatController implements AgentChatController {
   async setNotifyOnFinish(): Promise<void> {}
   async skipRetryDelay(): Promise<void> {}
 
-  async removeQueuedMessage(index: number): Promise<void> {
+  async removeQueuedMessage(index: number): Promise<UserInput | null> {
     const current = this.displayedSessionId
-    if (!current) return
-    await this.backend.sessions.removeQueued({ sessionId: current, index })
+    if (!current) return null
+    const removed = await this.backend.sessions.removeQueued({ sessionId: current, index })
     this.notifyChange()
+    return removed
   }
 
   async continueTurn(): Promise<void> {

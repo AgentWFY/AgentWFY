@@ -83,6 +83,7 @@ import {
   type WsMessage,
   type WsRpcRequest,
 } from './protocol.js'
+import type { UserInput } from '../agent/provider_types.js'
 import type {
   AgentBackend,
   AgentBackendEvent,
@@ -205,14 +206,16 @@ export class RemoteBackend implements AgentBackend {
     send: async (req): Promise<void> => {
       await this.ws.rpc<SessionsSendRequest, { ok: true }>('sessions.send', req)
     },
-    abort: async (req): Promise<void> => {
-      await this.ws.rpc<SessionsAbortRequest, { ok: true }>('sessions.abort', req)
+    abort: async (req): Promise<UserInput[]> => {
+      const res = await this.ws.rpc<SessionsAbortRequest, { ok: true; droppedQueue?: UserInput[] }>('sessions.abort', req)
+      return Array.isArray(res?.droppedQueue) ? res.droppedQueue : []
     },
     remove: async (req): Promise<void> => {
       await this.ws.rpc<SessionsRemoveRequest, { ok: true }>('sessions.remove', req)
     },
-    removeQueued: async (req): Promise<void> => {
-      await this.ws.rpc<SessionsRemoveQueuedRequest, { ok: true }>('sessions.removeQueued', req)
+    removeQueued: async (req): Promise<UserInput | null> => {
+      const res = await this.ws.rpc<SessionsRemoveQueuedRequest, { ok: true; removed?: UserInput | null }>('sessions.removeQueued', req)
+      return res?.removed ?? null
     },
     continueTurn: async (req): Promise<void> => {
       await this.ws.rpc<SessionsContinueRequest, { ok: true }>('sessions.continue', req)

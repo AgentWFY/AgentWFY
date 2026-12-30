@@ -297,6 +297,9 @@ class OpenAICompatibleSession implements ProviderSession {
   /** Survives across round trips, unlike `abortController` — each round builds
    *  a fresh one, so a stop that lands between rounds would otherwise be lost. */
   private _abortRequested = false
+  /** Set by `steer()` during a `state_changed` yield so a turn that was about
+   *  to finish continues into a new round to answer the steered message. */
+  private _steered = false
   /** Usage from the most recently completed request, shown in the status line. */
   private usage: SessionUsage = emptyUsage()
 
@@ -325,6 +328,7 @@ class OpenAICompatibleSession implements ProviderSession {
 
   async *stream(input: UserInput, executeTool: ToolExecutor): AsyncIterable<StreamEvent> {
     this._abortRequested = false
+    this._steered = false
     this.addUserMessage(input.text, input.files)
     this._committedLength = this.messages.length
     yield* this.doStream(executeTool)
@@ -332,12 +336,20 @@ class OpenAICompatibleSession implements ProviderSession {
 
   async *retry(executeTool: ToolExecutor): AsyncIterable<StreamEvent> {
     this._abortRequested = false
+    this._steered = false
     this.discardPartialResponse()
     yield* this.doStream(executeTool)
   }
 
+  steer(input: UserInput): void {
+    this.addUserMessage(input.text, input.files)
+    this._committedLength = this.messages.length
+    this._steered = true
+  }
+
   abort(): void {
     this._abortRequested = true
+    this._steered = false
     this.abortController?.abort()
   }
 
@@ -766,17 +778,25 @@ class OpenAICompatibleSession implements ProviderSession {
       }
       this._partialDisplayMessage = null
       this._committedLength = this.messages.length
+      this._steered = false
 
       yield { type: 'state_changed' }
+      this._steered = false
 
-      // Continue streaming with tool results
+      // Continue streaming with tool results (and any steered user messages)
       yield* this.doStream(executeTool)
       return
     }
 
-    // No pending tools — done
+    // No pending tools — done unless a user message steered in on `state_changed`.
     this._partialDisplayMessage = null
+    this._committedLength = this.messages.length
+    this._steered = false
     yield { type: 'state_changed' }
+    if (this._steered && !this._abortRequested) {
+      this._steered = false
+      yield* this.doStream(executeTool)
+    }
   }
 
   private async compactMessages(): Promise<boolean> {

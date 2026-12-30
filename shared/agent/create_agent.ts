@@ -12,7 +12,7 @@ import {
   writeSessionFile,
   ensureSessionsDir,
 } from './session_persistence.js'
-import type { ProviderSession, DisplayMessage } from './provider_types.js'
+import type { ProviderSession, DisplayMessage, UserInput } from './provider_types.js'
 import type { FileStore } from '../storage/file-store.js'
 import type { JsRuntime } from '../runtime/js_runtime.js'
 import { parseRunSqlRequest, routeSqlRequest } from '../db/sql-router.js'
@@ -281,8 +281,8 @@ export class AgentWFYAgent {
     return this.agent.queuedMessages
   }
 
-  removeQueuedMessage(index: number): void {
-    this.agent.removeFollowUp(index)
+  removeQueuedMessage(index: number): UserInput | null {
+    return this.agent.removeFollowUp(index)
   }
 
   /** The last turn stopped short and can be picked up again. */
@@ -383,9 +383,10 @@ export class AgentWFYAgent {
     return () => this.listeners.delete(listener)
   }
 
-  async abort(): Promise<void> {
-    this.agent.abort()
+  async abort(): Promise<UserInput[]> {
+    const unsent = this.agent.abort()
     await this.agent.waitForIdle()
+    return unsent
   }
 
   clearMessages(): void {

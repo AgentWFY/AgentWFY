@@ -250,7 +250,7 @@ export class LocalBackend implements AgentBackend {
     },
 
     abort: async ({ sessionId }) => {
-      await this.ctx.sessionManager.abortSession(sessionId)
+      return this.ctx.sessionManager.abortSession(sessionId)
     },
 
     remove: async ({ sessionId }) => {
@@ -258,7 +258,7 @@ export class LocalBackend implements AgentBackend {
     },
 
     removeQueued: async ({ sessionId, index }) => {
-      this.ctx.sessionManager.removeQueuedMessageForSession(sessionId, index)
+      return this.ctx.sessionManager.removeQueuedMessageForSession(sessionId, index)
     },
 
     continueTurn: async ({ sessionId }) => {

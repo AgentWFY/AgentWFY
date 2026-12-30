@@ -750,7 +750,13 @@ const STYLES = `
     border: 1px dashed var(--color-border);
     border-radius: var(--radius-sm);
     position: relative;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
     animation: queue-in 160ms ease-out;
+  }
+  .queue-item:hover {
+    background: var(--color-item-hover);
+    border-color: var(--color-text2);
   }
   .queue-item::before {
     content: "";
@@ -1879,16 +1885,24 @@ export class TlAgentChat extends HTMLElement {
     const inputArea = document.createElement('div')
     inputArea.className = 'input-area'
 
-    // Queued follow-up messages (shown above the composer while streaming).
+    // Queued messages (shown above the composer while streaming). Clicking an
+    // item pulls it back into the composer to edit; × drops it.
     this._queueEl = document.createElement('div')
     this._queueEl.className = 'queue-stack'
     this._queueEl.addEventListener('mousedown', (e) => {
-      const btn = (e.target as HTMLElement).closest('.queue-item-cancel') as HTMLElement | null
-      if (!btn) return
+      const cancelBtn = (e.target as HTMLElement).closest('.queue-item-cancel') as HTMLElement | null
+      if (cancelBtn) {
+        e.preventDefault()
+        e.stopPropagation()
+        const idx = parseInt(cancelBtn.dataset.cancelIdx ?? '-1', 10)
+        if (idx >= 0) void agentSession.removeQueuedMessage(idx)
+        return
+      }
+      const itemEl = (e.target as HTMLElement).closest('.queue-item') as HTMLElement | null
+      if (!itemEl) return
       e.preventDefault()
-      e.stopPropagation()
-      const idx = parseInt(btn.dataset.cancelIdx ?? '-1', 10)
-      if (idx >= 0) void agentSession.removeQueuedMessage(idx)
+      const idx = parseInt(itemEl.dataset.queueIdx ?? '-1', 10)
+      if (idx >= 0) void this.handleEditQueuedMessage(idx)
     })
     inputArea.appendChild(this._queueEl)
 
@@ -2126,9 +2140,23 @@ export class TlAgentChat extends HTMLElement {
     this.updateStopBtn()
   }
 
+  private async handleEditQueuedMessage(index: number) {
+    const sessionId = agentSession.state.activeSessionId
+    try {
+      const removed = await agentSession.removeQueuedMessage(index)
+      if (removed && sessionId === agentSession.state.activeSessionId) {
+        this._chatInputEl?.restoreDraft([removed])
+      }
+    } catch (e) {
+      this.error = e instanceof Error ? e.message : String(e)
+      this.updateErrorBanner()
+    }
+  }
+
   private async handleStop() {
     if (this._stopping) return
     this._stopping = true
+    const sessionId = agentSession.state.activeSessionId
     const token = ++this._stopToken
     // Only show "Stopping…" if the abort takes long enough to be noticeable,
     // avoiding unreadable label flicker on fast stops.
@@ -2140,7 +2168,10 @@ export class TlAgentChat extends HTMLElement {
     }, TlAgentChat.STOPPING_HINT_DELAY_MS)
 
     try {
-      await agentSession.abort()
+      const unsent = await agentSession.abort()
+      if (token === this._stopToken && sessionId === agentSession.state.activeSessionId && unsent.length > 0) {
+        this._chatInputEl?.restoreDraft(unsent)
+      }
     } catch (e) {
       if (token !== this._stopToken) return
       this.error = e instanceof Error ? e.message : String(e)
@@ -2380,13 +2411,13 @@ export class TlAgentChat extends HTMLElement {
     }
   }
 
-  /** Render the pending follow-up queue above the composer. Rebuilds only when
-   *  the set of queued messages actually changes (the snapshot hands us a fresh
-   *  array reference on every streaming tick). */
+  /** Render the pending queue above the composer. Rebuilds only when the set
+   *  of queued messages actually changes (the snapshot hands us a fresh array
+   *  reference on every streaming tick). */
   private updateQueue() {
     if (!this._queueEl) return
     const queue = agentSession.state.queuedMessages
-    const sig = queue.length + ':' + queue.map(m => `${m.text.length},${m.fileCount}`).join('|')
+    const sig = queue.length + ':' + queue.map(m => `${m.text.length}:${m.fileCount}:${m.text}`).join('|')
     if (sig === this._queueSig) return
     this._queueSig = sig
 
@@ -2405,14 +2436,14 @@ export class TlAgentChat extends HTMLElement {
       const filesHtml = m.fileCount > 0
         ? `<span class="queue-item-files" title="${m.fileCount} attachment${m.fileCount !== 1 ? 's' : ''}">${QUEUE_PAPERCLIP_SVG}${m.fileCount}</span>`
         : ''
-      return `<div class="queue-item">
-        <div class="queue-item-text" title="${escapeHtml(trimmed)}">${textHtml}</div>
+      return `<div class="queue-item" data-queue-idx="${i}" title="Click to edit">
+        <div class="queue-item-text">${textHtml}</div>
         ${filesHtml}
         <button class="queue-item-cancel" data-cancel-idx="${i}" title="Remove from queue" aria-label="Remove from queue">${QUEUE_CANCEL_SVG}</button>
       </div>`
     }).join('')
 
-    this._queueEl.innerHTML = `<div class="queue-header">${QUEUE_CLOCK_SVG}<span>Queued</span><span class="queue-sub">${count} message${count !== 1 ? 's' : ''} · sends after this response</span></div>${itemsHtml}`
+    this._queueEl.innerHTML = `<div class="queue-header">${QUEUE_CLOCK_SVG}<span>Queued</span><span class="queue-sub">${count} message${count !== 1 ? 's' : ''} · click to edit</span></div>${itemsHtml}`
     this._queueEl.classList.add('has-items')
   }
 

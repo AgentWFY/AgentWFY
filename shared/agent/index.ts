@@ -177,18 +177,27 @@ export class Agent {
     this.emit({ type: 'queue_changed' })
   }
 
-  /** Remove a not-yet-started follow-up by its index in the queue. No-op if
-   *  the index is out of range (e.g. it already started processing). */
-  removeFollowUp(index: number): void {
-    if (index < 0 || index >= this.followUpQueue.length) return
-    this.followUpQueue.splice(index, 1)
+  /** Remove a not-yet-started queued message by its index and return it, or
+   *  null if the index is out of range (e.g. it already started processing). */
+  removeFollowUp(index: number): UserInput | null {
+    if (index < 0 || index >= this.followUpQueue.length) return null
+    const [removed] = this.followUpQueue.splice(index, 1)
     this.emit({ type: 'queue_changed' })
+    return { text: removed.text, ...(removed.files ? { files: removed.files } : {}) }
   }
 
-  abort(): void {
-    if (!this._state.isStreaming) return
+  /** Abort the active run and return any unsent queued messages so the UI can
+   *  restore them to the composer instead of dropping them. */
+  abort(): UserInput[] {
+    if (!this._state.isStreaming) return []
     this.userAbortRequested = true
-    this.followUpQueue = []
+    const unsent = this.followUpQueue.splice(0).map((item) => ({
+      text: item.text,
+      ...(item.files ? { files: item.files } : {}),
+    }))
+    if (unsent.length > 0) {
+      this.emit({ type: 'queue_changed' })
+    }
     this.retryAbortController?.abort()
     this.toolAbortController?.abort()
     this.runAbortController?.abort()
@@ -197,6 +206,7 @@ export class Agent {
     } catch (err) {
       console.warn('[Agent] provider abort threw:', err)
     }
+    return unsent
   }
 
   /** Skip the retry delay and retry immediately. */
@@ -449,9 +459,46 @@ export class Agent {
                   this.emit({ type: 'status_line', text: event.text })
                   break
 
-                case 'state_changed':
+                case 'state_changed': {
+                  // When the provider has committed completed round(s) to its
+                  // display transcript, adopt them now and reset the in-flight
+                  // streaming buffer so the next round streams cleanly below.
+                  const committed = session.getDisplayMessages()
+                  if (committed.length > this._state.messages.length) {
+                    this._state.messages = committed
+                    streamingBlocks = []
+                    this._state.streamingMessage = { role: 'assistant', blocks: streamingBlocks, timestamp: Date.now() }
+                  }
+
+                  // Mid-turn steering: at this committed boundary, hand any
+                  // pending user messages to providers that implement `steer`.
+                  if (
+                    !this.userAbortRequested
+                    && !detached
+                    && typeof session.steer === 'function'
+                    && this.followUpQueue.length > 0
+                  ) {
+                    const steers = this.followUpQueue.splice(0)
+                    for (const item of steers) {
+                      const steerInput: UserInput = {
+                        text: item.text,
+                        ...(item.files ? { files: item.files } : {}),
+                      }
+                      // Snapshot just before each steered message so editing or
+                      // deleting the last user message rolls back cleanly to
+                      // right before it rather than dropping earlier rounds.
+                      this.captureRewindPoint(session, steerInput)
+                      session.steer(steerInput)
+                    }
+                    this._state.messages = session.getDisplayMessages()
+                    streamingBlocks = []
+                    this._state.streamingMessage = { role: 'assistant', blocks: streamingBlocks, timestamp: Date.now() }
+                    this.emit({ type: 'queue_changed' })
+                  }
+
                   this.emit({ type: 'state_changed' })
                   break
+                }
               }
             }
 

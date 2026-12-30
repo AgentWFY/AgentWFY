@@ -1,4 +1,5 @@
 import type { AgentSnapshot, FileContent } from './types.js'
+import type { UserInput } from './provider_types.js'
 import type { SessionListItem } from './session_manager.js'
 
 export type { SessionListItem } from './session_manager.js'
@@ -30,7 +31,8 @@ export interface AgentChatController {
 
   createSession(opts: ChatCreateSessionOpts): Promise<string | null>
   sendMessage(text: string, opts?: ChatSendOpts): Promise<void>
-  abort(): Promise<void>
+  /** Abort the active run and return any unsent queued messages. */
+  abort(): Promise<UserInput[]>
   closeSession(): Promise<void>
   loadSession(sessionId: string): Promise<void>
   switchTo(sessionId: string): Promise<void>
@@ -38,8 +40,8 @@ export interface AgentChatController {
 
   setNotifyOnFinish(value: boolean): Promise<void>
   skipRetryDelay(): Promise<void>
-  /** Remove a queued (not-yet-started) follow-up message by index. */
-  removeQueuedMessage(index: number): Promise<void>
+  /** Remove a queued (not-yet-started) message by index and return it. */
+  removeQueuedMessage(index: number): Promise<UserInput | null>
 
   /** Resume the unfinished last turn without sending a new message. */
   continueTurn(): Promise<void>

@@ -2,6 +2,7 @@ import { escapeHtml, imageDataUrl } from './chat_utils.js'
 import { listen, type DesktopEventMap } from '../events.js'
 import { agentSession } from '../services/agent-session.js'
 import type { FileContent } from '#shared/agent/types.js'
+import type { UserInput } from '#shared/agent/provider_types.js'
 
 type PendingAttachment = FileContent & { name: string }
 
@@ -231,7 +232,7 @@ export class TlChatInput extends HTMLElement {
         }
         if (!changedKeys.includes('isStreaming')) return
         if (this._textarea) {
-          const p = state.isStreaming ? 'Send follow-up message...' : 'Type your message here...'
+          const p = state.isStreaming ? 'Send a message...' : 'Type your message here...'
           if (this._textarea.placeholder !== p) this._textarea.placeholder = p
         }
       }),
@@ -301,6 +302,44 @@ export class TlChatInput extends HTMLElement {
 
   isEditing(): boolean {
     return this._editingLastMessage
+  }
+
+  /** Put unsent or pulled queued message(s) back into the composer without
+   *  discarding anything the user is already typing. */
+  restoreDraft(items: UserInput[]): void {
+    if (items.length === 0) return
+    this.cancelEdit()
+
+    const restoredParts: string[] = []
+    const restoredFiles: PendingAttachment[] = []
+    for (const item of items) {
+      const trimmed = item.text.trim()
+      if (trimmed) restoredParts.push(trimmed)
+      if (item.files) {
+        for (const f of item.files) {
+          if (f.mimeType.startsWith('image/') && f.data) {
+            restoredFiles.push({ ...f, name: 'image' })
+          }
+        }
+      }
+    }
+
+    const restoredText = restoredParts.join('\n\n')
+    if (restoredText) {
+      const current = this._inputValue.trim()
+      this._inputValue = current ? `${restoredText}\n\n${this._inputValue}` : restoredText
+    }
+    if (restoredFiles.length > 0) {
+      this._pendingAttachments = [...restoredFiles, ...this._pendingAttachments]
+      this.renderAttachmentStrip()
+    }
+    if (this._textarea) {
+      this._textarea.value = this._inputValue
+      this.autoResizeTextarea(this._textarea)
+      this._textarea.focus()
+      const end = this._inputValue.length
+      this._textarea.setSelectionRange(end, end)
+    }
   }
 
   private renderEditBanner() {
@@ -473,7 +512,7 @@ export class TlChatInput extends HTMLElement {
     this._textarea.id = 'msg-input'
     this._textarea.rows = 1
     this._textarea.placeholder = agentSession.state.isStreaming
-      ? 'Send follow-up message...'
+      ? 'Send a message...'
       : 'Type your message here...'
     this._textarea.value = this._inputValue
     this._textarea.addEventListener('keydown', (e) => this.handleKeydown(e))

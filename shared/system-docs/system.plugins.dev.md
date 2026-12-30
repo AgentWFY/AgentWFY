@@ -146,6 +146,17 @@ class MySession {
     yield* this._doStream(executeTool)
   }
 
+  // Optional: commit a new user message into an in-flight turn. Called by the
+  // core right after `yield { type: 'state_changed' }` (a committed boundary)
+  // when the user sent a message while streaming. Append it to internal + display
+  // messages so the next round sees it; if the turn was about to finish, keep
+  // streaming to answer it. Providers that omit `steer` receive queued messages
+  // on the next `stream()` call automatically.
+  // steer(input) {
+  //   this._addUserMessage(input.text, input.files)
+  //   this._steered = true
+  // }
+
   // Cancel the current stream. Iterator should complete (not throw).
   abort() { this.abortController?.abort() }
 

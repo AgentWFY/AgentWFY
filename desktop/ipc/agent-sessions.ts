@@ -29,7 +29,7 @@ export function registerAgentSessionHandlers(
   })
 
   ipcMain.handle(Channels.agent.abort, async (event) => {
-    await getChat(event).abort()
+    return getChat(event).abort()
   })
 
   ipcMain.handle(Channels.agent.closeSession, async (event) => {
@@ -83,8 +83,8 @@ export function registerAgentSessionHandlers(
   })
 
   ipcMain.handle(Channels.agent.removeQueuedMessage, async (event, index: number) => {
-    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return
-    await getChat(event).removeQueuedMessage(index)
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return null
+    return getChat(event).removeQueuedMessage(index)
   })
 
   ipcMain.handle(Channels.agent.continueTurn, async (event) => {
@@ -170,11 +170,9 @@ export function setupAgentChatPump(
     if (!wc.isDestroyed()) wc.send(channel, data)
   }
 
-  // Cheap signature of the queue. Follow-ups only push/shift/remove, so a
-  // change always changes the count or per-item shape — no need to hash text.
   const queueSig = (queue: AgentSnapshot['queuedMessages']): string => {
     let sig = String(queue.length)
-    for (const item of queue) sig += `|${item.text.length},${item.fileCount}`
+    for (const item of queue) sig += `|${item.text.length}:${item.fileCount}:${item.text}`
     return sig
   }
 

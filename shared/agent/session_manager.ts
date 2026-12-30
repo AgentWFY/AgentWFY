@@ -1,5 +1,5 @@
 import { AgentWFYAgent } from './create_agent.js'
-import type { DisplayMessage } from './provider_types.js'
+import type { DisplayMessage, UserInput } from './provider_types.js'
 import type { FileStore } from '../storage/file-store.js'
 import type { FileContent, QueuedMessage } from './types.js'
 import type { AgentSnapshot, AgentState } from './types.js'
@@ -324,10 +324,10 @@ export class AgentSessionManager {
     return agent
   }
 
-  async abortActive(): Promise<void> {
+  async abortActive(): Promise<UserInput[]> {
     const agent = this.activeAgent
-    if (!agent || !agent.isStreaming) return
-    await agent.abort()
+    if (!agent || !agent.isStreaming) return []
+    return agent.abort()
   }
 
   skipRetryDelay(): void {
@@ -410,13 +410,12 @@ export class AgentSessionManager {
     return () => this.sessionLifecycleListeners.delete(handlers)
   }
 
-  /** Abort a specific session by id. No-op if the session isn't tracked or isn't streaming. */
-  async abortSession(sessionId: string): Promise<void> {
+  /** Abort a specific session by id, returning any unsent queued messages.
+   *  No-op (returns `[]`) if the session isn't tracked or isn't streaming. */
+  async abortSession(sessionId: string): Promise<UserInput[]> {
     const entry = this.sessions.get(sessionId)
-    if (!entry) return
-    if (entry.agent.isStreaming) {
-      await entry.agent.abort()
-    }
+    if (!entry || !entry.agent.isStreaming) return []
+    return entry.agent.abort()
   }
 
   /** Dispose the in-memory session (if any) and delete its on-disk file. */
@@ -607,15 +606,15 @@ export class AgentSessionManager {
     }
   }
 
-  /** Remove a queued follow-up message from the active session by index. */
-  removeQueuedMessage(index: number): void {
-    this.activeAgent?.removeQueuedMessage(index)
+  /** Remove a queued message from the active session by index and return it. */
+  removeQueuedMessage(index: number): UserInput | null {
+    return this.activeAgent?.removeQueuedMessage(index) ?? null
   }
 
-  /** Remove a queued follow-up from a specific session (used by the backend
+  /** Remove a queued message from a specific session (used by the backend
    *  RPC surface, where the target is addressed by id rather than "active"). */
-  removeQueuedMessageForSession(sessionId: string, index: number): void {
-    this.findSessionEntry(sessionId)?.agent.removeQueuedMessage(index)
+  removeQueuedMessageForSession(sessionId: string, index: number): UserInput | null {
+    return this.findSessionEntry(sessionId)?.agent.removeQueuedMessage(index) ?? null
   }
 
   /** Serializable follow-up queue for a specific session (empty if unknown). */

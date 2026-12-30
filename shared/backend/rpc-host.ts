@@ -86,15 +86,17 @@ export async function dispatchBackendRpc(
     case 'sessions.send':
       await backend.sessions.send(params as SessionsSendRequest)
       return { ok: true }
-    case 'sessions.abort':
-      await backend.sessions.abort(params as SessionsAbortRequest)
-      return { ok: true }
+    case 'sessions.abort': {
+      const droppedQueue = await backend.sessions.abort(params as SessionsAbortRequest)
+      return { ok: true, droppedQueue }
+    }
     case 'sessions.remove':
       await backend.sessions.remove(params as SessionsRemoveRequest)
       return { ok: true }
-    case 'sessions.removeQueued':
-      await backend.sessions.removeQueued(params as SessionsRemoveQueuedRequest)
-      return { ok: true }
+    case 'sessions.removeQueued': {
+      const removed = await backend.sessions.removeQueued(params as SessionsRemoveQueuedRequest)
+      return { ok: true, removed }
+    }
     case 'sessions.continue':
       await backend.sessions.continueTurn(params as SessionsContinueRequest)
       return { ok: true }

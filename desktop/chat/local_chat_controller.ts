@@ -12,6 +12,7 @@ import type {
   SessionListItem,
 } from '#shared/agent/chat_controller.js'
 import type { AgentSnapshot, FileContent } from '#shared/agent/types.js'
+import type { UserInput } from '#shared/agent/provider_types.js'
 
 export class LocalChatController implements AgentChatController {
   constructor(private readonly getSessionManager: () => AgentSessionManager) {}
@@ -58,8 +59,8 @@ export class LocalChatController implements AgentChatController {
     await this.sessionManager.sendMessage(text, opts)
   }
 
-  async abort(): Promise<void> {
-    await this.sessionManager.abortActive()
+  async abort(): Promise<UserInput[]> {
+    return this.sessionManager.abortActive()
   }
 
   async closeSession(): Promise<void> {
@@ -86,8 +87,8 @@ export class LocalChatController implements AgentChatController {
     this.sessionManager.skipRetryDelay()
   }
 
-  async removeQueuedMessage(index: number): Promise<void> {
-    this.sessionManager.removeQueuedMessage(index)
+  async removeQueuedMessage(index: number): Promise<UserInput | null> {
+    return this.sessionManager.removeQueuedMessage(index)
   }
 
   async continueTurn(): Promise<void> {

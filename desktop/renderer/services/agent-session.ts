@@ -1,4 +1,4 @@
-import type { DisplayMessage, ProviderInfo } from '#shared/agent/provider_types.js'
+import type { DisplayMessage, ProviderInfo, UserInput } from '#shared/agent/provider_types.js'
 import type { FileContent, QueuedMessage, RetryState } from '#shared/agent/types.js'
 import { applyStreamOps } from '#shared/agent/stream_delta.js'
 import type {
@@ -167,9 +167,9 @@ class AgentSessionService {
     await window.ipc?.agent.closeSession()
   }
 
-  async abort(): Promise<void> {
-    if (!this._state.isStreaming && !this._state.retryState) return
-    await window.ipc?.agent.abort()
+  async abort(): Promise<UserInput[]> {
+    if (!this._state.isStreaming && !this._state.retryState) return []
+    return await window.ipc?.agent.abort() ?? []
   }
 
   async reconnect(): Promise<void> {
@@ -181,8 +181,8 @@ class AgentSessionService {
     await window.ipc?.agent.retryNow()
   }
 
-  async removeQueuedMessage(index: number): Promise<void> {
-    await window.ipc?.agent.removeQueuedMessage(index)
+  async removeQueuedMessage(index: number): Promise<UserInput | null> {
+    return await window.ipc?.agent.removeQueuedMessage(index) ?? null
   }
 
   /** Resume the unfinished last turn without sending a new message. */

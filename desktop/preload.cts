@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import { Channels } from './ipc/channels.cjs';
 import type { PushMap, PushChannel, SidebarPanel } from './ipc/schema.js';
 import type { AppIpc, TaskRunRead, TraceEvent } from './renderer/ipc-types/index.js';
+import type { UserInput } from '#shared/agent/provider_types.js';
 
 // --- Helpers ---
 
@@ -311,7 +312,7 @@ if (isApp) {
       sendMessage(text: string, options?: { streamingBehavior?: 'followUp'; files?: Array<{ type: 'file'; data: string; mimeType: string }> }): Promise<void> {
         return ipcRenderer.invoke(Channels.agent.sendMessage, text, options);
       },
-      abort(): Promise<void> {
+      abort(): Promise<UserInput[]> {
         return ipcRenderer.invoke(Channels.agent.abort);
       },
       closeSession(): Promise<void> {
@@ -347,7 +348,7 @@ if (isApp) {
       retryNow(): Promise<void> {
         return ipcRenderer.invoke(Channels.agent.retryNow);
       },
-      removeQueuedMessage(index: number): Promise<void> {
+      removeQueuedMessage(index: number): Promise<UserInput | null> {
         return ipcRenderer.invoke(Channels.agent.removeQueuedMessage, index);
       },
       continueTurn(): Promise<void> {

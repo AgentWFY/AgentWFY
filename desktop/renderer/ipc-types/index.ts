@@ -16,6 +16,7 @@ import type { DbApi } from './db.js'
 import type { TasksApi } from './tasks.js'
 import type { TracesApi } from './traces.js'
 import type { FileContent } from '#shared/agent/types.js'
+import type { UserInput } from '#shared/agent/provider_types.js'
 import type {
   AgentSnapshot,
   ChatStreamingPatch,
@@ -61,7 +62,7 @@ export interface ProvidersApi {
 export interface AgentApi {
   createSession(opts?: { label?: string; prompt?: string; providerId?: string; providerOptions?: Record<string, unknown>; files?: FileContent[] }): Promise<string>
   sendMessage(text: string, options?: { streamingBehavior?: 'followUp'; files?: FileContent[] }): Promise<void>
-  abort(): Promise<void>
+  abort(): Promise<UserInput[]>
   closeSession(): Promise<void>
   loadSession(sessionId: string): Promise<void>
   switchTo(sessionId: string): Promise<void>
@@ -73,7 +74,7 @@ export interface AgentApi {
   onStreaming(callback: (data: ChatStreamingPatch) => void): () => void
   unloadSession(sessionId: string): Promise<void>
   retryNow(): Promise<void>
-  removeQueuedMessage(index: number): Promise<void>
+  removeQueuedMessage(index: number): Promise<UserInput | null>
   continueTurn(): Promise<void>
   deleteLastMessage(): Promise<void>
   resendLastMessage(): Promise<void>
